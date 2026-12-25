@@ -296,3 +296,15 @@ def test_wall_between_curls_is_cut_only_when_the_pick_is_hair(rp):
     hair, person = rp.open_gaps(rgb, alpha, loose=True), rp.open_gaps(rgb, alpha)
     assert hair[0, 62, 62] < 0.1 and person[0, 62, 62] == 1                              # a white button stays on a person
     assert hair[0, 92, 62] > 0.95 and hair[0, 120, 80] == 1
+
+
+def test_find_button_looks_at_one_frame_and_follows_nothing(rp, monkeypatch):
+    seen = []
+    m = torch.zeros(1, 64, 64, dtype=torch.bool)
+    m[:, 10:40, 10:40] = True
+    monkeypatch.setattr(rp, "find_objects", lambda model, clip, frame, t, c, **k: seen.append(frame.shape[0]) or m)
+    monkeypatch.setattr(rp, "follow", lambda *a, **k: pytest.fail("Find must not follow the clip"))
+    monkeypatch.setattr(rp.RotoPick, "_preview", staticmethod(lambda frame, items, chosen, at, n: {"names": [t for t, _ in items]}))
+    img = torch.rand(9, 64, 64, 3)
+    out = rp.RotoPick().pick(img, None, None, True, "hat", "", 0, "auto", 0.4, 8, only_find=True)
+    assert out["ui"]["rotopick"][0]["names"] == ["hat"] and seen == [1] and out["result"][0] is img

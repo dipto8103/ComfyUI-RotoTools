@@ -53,8 +53,8 @@ function setupNode(node) {
     }
     const W = (n) => node.widgets?.find((x) => x.name === n);
     const set = (n, v) => { const w = W(n); if (w && w.value !== v) { w.value = v; w.callback?.(v); node.graph?.setDirtyCanvas?.(true, true); } };
-    const cw = W("clicks");
-    if (cw) { cw.hidden = true; cw.options = cw.options || {}; cw.options.hidden = true; cw.computeSize = () => [0, -4]; }
+    const cw = W("clicks"), of = W("only_find");
+    for (const w of [cw, of]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
 
     const root = el("div", "rtp"), bar = el("div", "rtp-bar"), view = el("div", "rtp-view"), chips = el("div", "rtp-chips");
     const find = el("button", "rtp-find", "🔍 Find");
@@ -71,7 +71,7 @@ function setupNode(node) {
     bar.append(find, all, noClicks, slider, info);
     view.append(canvas, msg);
     root.append(bar, view, chips);
-    const st = { data: null, img: null, ids: null, w: 0, h: 0, centers: [], stale: false };
+    const st = { data: null, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, added: 0 };
 
     const clicks = () => { try { return JSON.parse(cw?.value || "[]"); } catch { return []; } };
     const chosen = () => {
@@ -183,21 +183,65 @@ function setupNode(node) {
         if (id && !e.shiftKey && !e.altKey) return toggle(id);
         const pts = clicks();
         pts.push([+(x / st.w).toFixed(4), +(y / st.h).toFixed(4), e.altKey ? 0 : 1]);
+        if (!e.altKey) st.added++;
         set("clicks", JSON.stringify(pts));
         st.stale = true;
         draw();
     });
     canvas.title = "Click an object: pick it / leave it out.  Click empty space (or Shift-click anywhere): add that thing.  " +
         "Alt-click: this spot does not belong to the thing clicked last.";
-    find.addEventListener("click", () => {
+    // ComfyUI hands results to the nodes only for jobs it queued itself, so wait for this one here
+    async function result(job, me) {
+        for (let gone = 0; gone < 3;) {
+            await new Promise((r) => setTimeout(r, 400));
+            const h = (await (await api.fetchApi(`/history/${job}`)).json())[job];
+            if (h) {
+                const bad = h.status?.messages?.find((m) => m[0] === "execution_error");
+                if (bad) throw new Error(bad[1].exception_message);
+                return h.outputs?.[me]?.rotopick?.[0];
+            }
+            const q = await (await api.fetchApi("/queue")).json();
+            gone = [...q.queue_running, ...q.queue_pending].some((x) => x[1] === job) ? 0 : gone + 1;
+        }
+    }
+    find.addEventListener("click", async () => {
         view.classList.add("busy");
         find.disabled = true;
         info.textContent = "Looking…";
-        setTimeout(() => { find.disabled = false; }, 4000);
-        app.queuePrompt(0, 1, [String(node.id)]);
+        // A job of its own with only this node and what feeds it. Not app.queuePrompt(): other node packs wrap that and
+        // lose the "only this node" part (the whole workflow ran), and it moves the batch on to the next shot.
+        try {
+            const { output, workflow } = await app.graphToPrompt();
+            const me = Object.keys(output).find((k) => k === String(node.id) || k.endsWith(":" + node.id));
+            const part = {}, todo = me ? [me] : [];
+            while (todo.length) {
+                const id = todo.pop();
+                if (part[id] || !output[id]) continue;
+                part[id] = output[id];
+                for (const v of Object.values(output[id].inputs)) if (Array.isArray(v) && v.length === 2) todo.push(String(v[0]));
+            }
+            if (!me) throw new Error("the node is switched off (bypassed or muted)");
+            part[me] = { ...part[me], inputs: { ...part[me].inputs, only_find: true } };
+            const job = (await api.queuePrompt(-1, { output: part, workflow })).prompt_id;
+            const d = await result(job, me);
+            if (!d) throw new Error("no shot came in (all done or left out?)");
+            // something was added by a click while only some were picked: pick the new one too
+            const k = parseKeep(W("keep")?.value), extra = d.names.map((t, i) => t === "clicked" ? i + 1 : 0).filter(Boolean);
+            if (k.length && st.added) set("keep", [...new Set([...k, ...extra.slice(-st.added)])].sort((x, y) => x - y).join(","));
+            st.added = 0;
+            await show(d);
+        } catch (e) {
+            console.error("[RotoTools] find", e);
+            node.rotoPick.failed();
+            info.textContent = "Find did not work: " + (e?.response?.error?.message || e?.message || e);
+        }
     });
     all.addEventListener("click", () => { set("keep", ""); draw(); });
-    noClicks.addEventListener("click", () => { set("clicks", ""); st.stale = !!st.data; draw(); });
+    noClicks.addEventListener("click", () => {
+        const k = parseKeep(W("keep")?.value), gone = (i) => st.data?.names[i - 1] === "clicked";
+        if (k.some(gone)) set("keep", k.filter((i) => !gone(i)).join(","));      // their numbers go too
+        set("clicks", ""); st.added = 0; st.stale = !!st.data; draw();
+    });
     slider.addEventListener("change", () => { set("pick_frame", Number(slider.value)); st.stale = true; draw(); });
     for (const n of ["find", "keep", "pick_frame", "confidence", "also_hide"]) {
         const w = W(n);

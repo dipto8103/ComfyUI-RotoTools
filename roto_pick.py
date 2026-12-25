@@ -764,12 +764,14 @@ class RotoPick:
                                                                    "People you did not pick are always hidden."}),
                 # filled by clicks in the preview: [[x, y, 1 or 0], ...] in 0..1; hidden on the node
                 "clicks": ("STRING", {"default": ""}),
+                # set by the Find button only: show what is there on the pick frame, do not follow it through the clip
+                "only_find": ("BOOLEAN", {"default": False}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     def pick(self, images, sam_model, sam_clip, manual_pick, find, keep, pick_frame, kind, confidence, hide_margin,
-             also_hide="", clicks="", unique_id=None):
+             also_hide="", clicks="", only_find=False, unique_id=None):
         n, h, w = images.shape[:3]
         if not manual_pick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
@@ -798,6 +800,9 @@ class RotoPick:
         wanted = parse_numbers(keep)
         chosen = [i for i in range(len(items)) if not wanted or i + 1 in wanted]
         ui = self._preview(frame[0], items, chosen, at, n)
+        if only_find:
+            print("[RotoPick] %s | found %d on frame %d in %.1f s" % (find, len(items), at, time.time() - t0))
+            return {"ui": {"rotopick": [ui]}, "result": (images, None, torch.zeros((n, h, w)))}
         if not chosen:
             print("[RotoPick] nothing to roto: '%s' found %d, keep = '%s'" % (find, len(items), keep))
             raise ValueError("Roto Pick found nothing to roto for '%s'%s on frame %d. Try another word, a lower "
