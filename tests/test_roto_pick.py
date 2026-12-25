@@ -130,6 +130,19 @@ def test_a_hand_from_outside_the_picture_is_no_stray(rp):
     assert r[0][hand].all() and not p[0][hand].any()
 
 
+def test_lips_belong_to_the_face_but_gaps_in_hair_stay(rp):
+    h, w = 200, 200
+    face, lips, big = disc(h, w, 100, 100, 70), disc(h, w, 130, 100, 10), disc(h, w, 80, 100, 30)
+    m = torch.from_numpy(np.stack([face & ~lips, face & ~big, face]))
+    out = rp.close_holes(m).numpy()
+    assert (out[0] == face).all()                         # small and closed in: filled
+    assert (out[1] == (face & ~big)).all()                # a big opening is real
+    assert (out[2] == face).all()
+    gaps = rp.RotoPick._has_gaps
+    assert gaps(["hair"]) and gaps(["curly hair"]) and gaps(["tattoos"]) and gaps(["earring"])
+    assert not gaps(["face"]) and not gaps(["tank top"]) and not gaps(["hat"]) and not gaps(["jacket"])
+
+
 def test_crumbs_go_to_the_side_they_lie_in(rp):
     h = w = 400
     me, friend = disc(h, w, 130, 200, 90), disc(h, w, 310, 200, 60)

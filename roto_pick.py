@@ -24,6 +24,9 @@ WHOLE, PART, SURFACE = "whole person / thing", "part (hair, face, clothes, tatto
 KINDS = ["auto", WHOLE, PART, SURFACE]
 SURFACE_WORDS = ("sky", "floor", "ground", "wall", "road", "street", "grass", "sand", "water", "sea", "snow", "ceiling",
                  "background", "carpet", "field", "beach")
+# parts with real gaps in them: their holes stay open
+OPEN_WORDS = ("hair", "curl", "beard", "moustache", "mustache", "fur", "feather", "tattoo", "lace", "net", "chain",
+              "necklace", "jewel", "glasses", "ring", "strap", "belt", "veil")
 COLORS = [(255, 70, 70), (60, 200, 90), (80, 130, 255), (255, 200, 40), (235, 90, 235), (40, 210, 220), (255, 145, 50),
           (165, 105, 255), (150, 235, 90), (255, 160, 190)]
 
@@ -441,6 +444,22 @@ def drop_specks(m, share=0.004):
     return out
 
 
+def close_holes(m, share=0.05):
+    """SAM leaves the lips out of a face, or a button out of a shirt: holes with the part all around them and smaller
+    than `share` of it are filled. (B,H,W) bool cpu"""
+    from scipy import ndimage as nd
+    out = m.clone()
+    for t in range(len(m)):
+        x = m[t].numpy()
+        lab, c = nd.label(nd.binary_fill_holes(x) & ~x)
+        if not c:
+            continue
+        size = np.bincount(lab.ravel())
+        size[0] = 0
+        out[t] |= torch.from_numpy(((size > 0) & (size < share * x.sum()))[lab])
+    return out
+
+
 def steady(m, images=None, other=0.10):
     """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours. Unless
     something else is really there on that frame: a hand that moves fast across the hair. That shows in the blurred
@@ -751,6 +770,8 @@ class RotoPick:
         t1 = time.time()
         p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine, kind == WHOLE)
         t2 = time.time()
+        if kind == PART and not self._has_gaps([items[i][0] for i in chosen]):
+            p = close_holes(p)
         pick, hide = p, q & ~p
         pick = drop_specks(pick)
         t3 = time.time()
@@ -776,6 +797,10 @@ class RotoPick:
             elif out:
                 out[-1][1].append((x, y))
         return out
+
+    @staticmethod
+    def _has_gaps(terms):
+        return any(w.startswith(o) or w.endswith(o) for t in terms for w in t.lower().split() for o in OPEN_WORDS)
 
     @staticmethod
     def _guess_kind(terms, pick, people):
