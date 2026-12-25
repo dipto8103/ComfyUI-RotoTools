@@ -596,7 +596,32 @@ def spread(src, mask, sizes=(1.5, 3, 6, 12, 24)):
     return est, got
 
 
-def open_gaps(rgb, alpha, px=1.0):
+def calm(x, back, px=1.0):
+    """0..1: is the background around here one plain colour (a wall, a sky)? Only then does "this pixel has the colour of
+    the background" prove a gap; among trees every colour turns up. x (B,3,H,W), back (B,1,H,W)"""
+    est, _ = spread(torch.cat([x, x * x], 1), back, [s * px for s in (24, 48, 96)])
+    mean, square = est[:, :3], est[:, 3:]
+    rough = (square - mean * mean).clamp_min(0).sum(1, keepdim=True).sqrt()
+    return ((0.17 - rough) / 0.07).clamp(0, 1)
+
+
+def keep_solid(alpha, pick, rgb, px=1.0, hide=None):
+    """LTX makes dark hair in front of dark trees half see-through, over the whole head. Deep inside SAM's outline a half
+    clear pixel becomes solid. Not in front of a plain wall that looks different from the hair: there LTX sees well, and
+    half clear means a gap between curls."""
+    x, a, p = rgb.movedim(-1, 1), alpha[:, None], pick[:, None].float()
+    inside = blur((grow(pick, -max(1, round(4 * px))) > 0)[:, None].float(), 1.5 * px)
+    back = (a <= 0.02).float() * (1 - p)
+    plain = calm(x, back if hide is None else back * (~hide[:, None]).float(), px)
+    behind, seen = spread(x, back, [s * px for s in (3, 6, 12, 24, 48, 96)])
+    other = (((x - behind).square().sum(1, keepdim=True).sqrt() - 0.25) / 0.2).clamp(0, 1) * p
+    share = blur(other, 6 * px) / blur(p, 6 * px).clamp_min(1e-3)
+    gaps = plain * ((share - 0.1) / 0.2).clamp(0, 1) * seen
+    k = inside * ((a - 0.15) / 0.2).clamp(0, 1) * (1 - gaps)
+    return (a + (1 - a) * k)[:, 0]
+
+
+def open_gaps(rgb, alpha, px=1.0, hide=None):
     """Between loose curls LTX often calls the wall solid. There the picture knows better: a pixel that has the colour of
     the background and not that of the hair is a gap. Only in strands (many half clear pixels around), only where hair
     and background differ clearly, and it never adds anything. rgb (B,H,W,3), alpha (B,H,W)."""
@@ -611,6 +636,8 @@ def open_gaps(rgb, alpha, px=1.0):
     cover = ((cover - 0.05) / 0.5).clamp(0, 1)
     strands = blur(((a > 0.03) & (a < 0.97)).float(), 6 * px)
     trust = ((strands - 0.18) / 0.14).clamp(0, 1) * ((far.sqrt() - 0.25) / 0.2).clamp(0, 1) * has * seen
+    wall = (a <= 0.02).float()
+    trust = trust * calm(x, wall if hide is None else wall * (~hide[:, None]).float(), px)
     return (a * (1 - trust) + torch.minimum(a, cover) * trust)[:, 0]
 
 
@@ -865,7 +892,9 @@ class RotoFinish:
         dev = _device()
         n, h, w = original.shape[:3]
         if ltx_matte.shape[0] < n or ltx_matte.shape[1:3] != original.shape[1:3]:
-            raise ValueError("Roto Finish: the matte is %d x %d, %d frames, but the original is %d x %d, %d frames." % (
+            raise ValueError("Roto Finish: the matte is %d x %d, %d frames, but the original is %d x %d, %d frames. "
+                             "LTX needs width and height in steps of 32 and 8n+1 frames: pad the clip before LTX and "
+                             "crop the matte back (the workflow's Prepare and Decode groups do that)." % (
                 ltx_matte.shape[2], ltx_matte.shape[1], ltx_matte.shape[0], w, h, n))
         rgba, alphas = [], []
         for s in _batches(n, 4):
@@ -882,10 +911,10 @@ class RotoFinish:
                     reach = (60 if roto_pick["kind"] == WHOLE else 24) * px
                     a = a * belongs(p, q, reach, 1.0 * px)
                     if fill_missing:
-                        a = fill_missed(a, p, rgb, px)
+                        a = keep_solid(fill_missed(a, p, rgb, px), p, rgb, px, q)
             if clean_edges:
                 if not (roto_pick and roto_pick["kind"] == SURFACE):
-                    a = open_gaps(rgb, a, min(h, w) / 540)
+                    a = open_gaps(rgb, a, min(h, w) / 540, q if roto_pick else None)
                 rgb = clean_edges_fn(rgb, a)
             rgba.append(torch.cat([rgb, a[..., None]], -1).cpu())
             alphas.append(a.cpu())

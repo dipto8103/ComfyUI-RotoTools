@@ -143,6 +143,32 @@ def test_lips_belong_to_the_face_but_gaps_in_hair_stay(rp):
     assert not gaps(["face"]) and not gaps(["tank top"]) and not gaps(["hat"]) and not gaps(["jacket"])
 
 
+def test_a_dark_head_before_dark_trees_is_solid_but_gaps_between_curls_stay(rp):
+    h, w = 200, 200
+    head = torch.from_numpy(disc(h, w, 100, 100, 60))[None]
+    alpha = head.float()
+    core = torch.from_numpy(disc(h, w, 100, 100, 45))[0:h]
+    # LTX half sees the dark hair in front of dark trees
+    dark = torch.full((1, h, w, 3), 0.10)
+    dark[head] = torch.tensor([0.07, 0.06, 0.08])
+    out = rp.keep_solid(alpha * 0.55, head, dark)
+    assert float(out[0][core].min()) > 0.95
+    assert float(out[0][~head[0]].max()) == 0                        # nothing is added outside
+    # brown curls in front of a cream wall, with a gap SAM did not see
+    wall = torch.tensor([0.95, 0.85, 0.65])
+    curls = wall.expand(1, h, w, 3).clone()
+    curls[head] = torch.tensor([0.30, 0.18, 0.10])
+    gap = torch.from_numpy(disc(h, w, 100, 100, 5))
+    curls[0][gap] = wall
+    a = alpha.clone()
+    a[0][gap] = 0.5
+    out = rp.keep_solid(a, head, curls)
+    assert float(out[0][gap].max()) < 0.6
+    # what LTX sees as clear (between arm and body) stays clear
+    a[0][gap] = 0.05
+    assert float(rp.keep_solid(a, head, dark)[0][gap].max()) < 0.1
+
+
 def test_crumbs_go_to_the_side_they_lie_in(rp):
     h = w = 400
     me, friend = disc(h, w, 130, 200, 90), disc(h, w, 310, 200, 60)
