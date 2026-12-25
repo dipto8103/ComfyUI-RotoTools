@@ -122,6 +122,32 @@ Long shots in one Run. LTX gets slow and runs out of memory on long clips, so Sp
 - When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run again with the same settings and it goes on from there.
 - If Windows runs out of memory, start ComfyUI with `--disable-pinned-memory` and close other big programs.
 
+## App Mode
+ComfyUI's App Mode shows a workflow without nodes and wires. The RotoTools panels are too big for its narrow settings column, so a workflow
+can ask for them in the large middle, as steps. Add this to `extra` in the workflow file (node ids and widget names of your own workflow):
+
+```json
+"rototools_app": {
+  "steps": [
+    { "title": "Videos", "node": 133, "widget": "video_batch_preview", "hint": "Drop videos or folders here." },
+    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto.", "hint_off": "Just press Run." },
+    { "title": "Live",   "node": 110, "widget": "preview",             "hint": "The roto while it is being made." },
+    { "title": "Review", "node": 134, "widget": "vr_player",           "hint": "Drag the line to compare." }
+  ],
+  "names": { "114": "Making the roto" },
+  "readout": 131,
+  "folder": [117, "value"],
+  "advanced": [[141, "confidence"]]
+}
+```
+
+`names` = what the status line says while that node runs, `readout` = a Spec Readout node and `folder` = the save folder, both shown under
+Review, `advanced` = settings that go behind **More settings** (they must also be chosen as inputs of the app). All but `steps` can be left out.
+Every step must sit on the main canvas, not inside a subgraph. They are the same panels as on the nodes: switch to the graph and back at any time.
+
+**Queue**: *Run* adds one job (or *Number of runs*), also while another one is running. *Run all* / *Queue more* on the Videos step adds
+every video that is still to do. *Clear waiting* empties the queue but finishes the running video, *Stop* stops only the running one.
+
 ## Install
 
 **Comfy Registry / ComfyUI-Manager** (once published): search for `RotoTools` in ComfyUI-Manager, or run `comfy node install rototools`.
