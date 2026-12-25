@@ -599,16 +599,21 @@ def spread(src, mask, sizes=(1.5, 3, 6, 12, 24)):
 def calm(x, back, px=1.0):
     """0..1: is the background around here one plain colour (a wall, a sky)? Only then does "this pixel has the colour of
     the background" prove a gap; among trees every colour turns up. x (B,3,H,W), back (B,1,H,W)"""
-    est, _ = spread(torch.cat([x, x * x], 1), back, [s * px for s in (24, 48, 96)])
+    f = max(1, min(8, round(4 * px), x.shape[-2] // 16, x.shape[-1] // 16))     # a wide look: a small picture is enough
+    n = F.avg_pool2d(back, f, ceil_mode=True)
+    y = F.avg_pool2d(torch.cat([x, x * x], 1) * back, f, ceil_mode=True) / n.clamp_min(1e-5)
+    est, _ = spread(y, n, [s * px / f for s in (24, 48, 96)])
+    est = F.interpolate(est, size=x.shape[-2:], mode="bilinear", align_corners=False)
     mean, square = est[:, :3], est[:, 3:]
     rough = (square - mean * mean).clamp_min(0).sum(1, keepdim=True).sqrt()
     return ((0.17 - rough) / 0.07).clamp(0, 1)
 
 
-def keep_solid(alpha, pick, rgb, px=1.0, hide=None):
+def keep_solid(alpha, pick, rgb, px=1.0, hide=None, loose=False):
     """LTX makes dark hair in front of dark trees half see-through, over the whole head. Deep inside SAM's outline a half
     clear pixel becomes solid. Not in front of a plain wall that looks different from the hair: there LTX sees well, and
-    half clear means a gap between curls."""
+    half clear means a gap between curls. loose: the pick itself is hair or the like, there a single pixel with the
+    colour of the wall is a gap too."""
     x, a, p = rgb.movedim(-1, 1), alpha[:, None], pick[:, None].float()
     inside = blur((grow(pick, -max(1, round(4 * px))) > 0)[:, None].float(), 1.5 * px)
     back = (a <= 0.02).float() * (1 - p)
@@ -616,15 +621,19 @@ def keep_solid(alpha, pick, rgb, px=1.0, hide=None):
     behind, seen = spread(x, back, [s * px for s in (3, 6, 12, 24, 48, 96)])
     other = (((x - behind).square().sum(1, keepdim=True).sqrt() - 0.25) / 0.2).clamp(0, 1) * p
     share = blur(other, 6 * px) / blur(p, 6 * px).clamp_min(1e-3)
-    gaps = plain * ((share - 0.1) / 0.2).clamp(0, 1) * seen
+    gaps = ((share - 0.1) / 0.2).clamp(0, 1)
+    if loose:
+        gaps = torch.maximum(gaps, 1 - other)
+    gaps = gaps * plain * seen
     k = inside * ((a - 0.15) / 0.2).clamp(0, 1) * (1 - gaps)
     return (a + (1 - a) * k)[:, 0]
 
 
-def open_gaps(rgb, alpha, px=1.0, hide=None):
+def open_gaps(rgb, alpha, px=1.0, hide=None, loose=False):
     """Between loose curls LTX often calls the wall solid. There the picture knows better: a pixel that has the colour of
     the background and not that of the hair is a gap. Only in strands (many half clear pixels around), only where hair
-    and background differ clearly, and it never adds anything. rgb (B,H,W,3), alpha (B,H,W)."""
+    and background differ clearly, and it never adds anything. loose: the pick itself is hair or the like, then a pixel
+    with just the colour of what is next to the hair (wall, skin) is a gap everywhere. rgb (B,H,W,3), alpha (B,H,W)."""
     x, a = rgb.movedim(-1, 1), alpha[:, None]
     deep = (grow(alpha >= 0.97, -round(12 * px)) > 0)[:, None].float()
     wide = [s * px for s in (1.5, 3, 6, 12, 24, 48, 96)]
@@ -638,6 +647,12 @@ def open_gaps(rgb, alpha, px=1.0, hide=None):
     trust = ((strands - 0.18) / 0.14).clamp(0, 1) * ((far.sqrt() - 0.25) / 0.2).clamp(0, 1) * has * seen
     wall = (a <= 0.02).float()
     trust = trust * calm(x, wall if hide is None else wall * (~hide[:, None]).float(), px)
+    if loose:
+        same = ((0.2 - (x - behind).square().sum(1, keepdim=True).sqrt()) / 0.08).clamp(0, 1)
+        # the hair's colour from a wider look: close by, the bit of wall itself counts as solid hair
+        wide_own, has = spread(x, (a >= 0.97).float() * (1 - same), [s * px for s in (12, 24, 48)])
+        far = (wide_own - behind).square().sum(1, keepdim=True).sqrt()
+        a = a * (1 - same * ((far - 0.45) / 0.15).clamp(0, 1) * has * seen)
     return (a * (1 - trust) + torch.minimum(a, cover) * trust)[:, 0]
 
 
@@ -797,7 +812,8 @@ class RotoPick:
         t1 = time.time()
         p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine, kind == WHOLE)
         t2 = time.time()
-        if kind == PART and not self._has_gaps([items[i][0] for i in chosen]):
+        loose = kind == PART and self._has_gaps([items[i][0] for i in chosen])
+        if kind == PART and not loose:
             p = close_holes(p)
         pick, hide = p, q & ~p
         pick = drop_specks(pick)
@@ -808,7 +824,7 @@ class RotoPick:
             find, len(items), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, t3 - t2, time.time() - t3))
         ui["kind"] = kind
         return {"ui": {"rotopick": [ui]},
-                "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px}, pick.float())}
+                "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, pick.float())}
 
     @staticmethod
     def _clicked(text):
@@ -911,10 +927,11 @@ class RotoFinish:
                     reach = (60 if roto_pick["kind"] == WHOLE else 24) * px
                     a = a * belongs(p, q, reach, 1.0 * px)
                     if fill_missing:
-                        a = keep_solid(fill_missed(a, p, rgb, px), p, rgb, px, q)
+                        a = keep_solid(fill_missed(a, p, rgb, px), p, rgb, px, q, roto_pick.get("loose", False))
             if clean_edges:
                 if not (roto_pick and roto_pick["kind"] == SURFACE):
-                    a = open_gaps(rgb, a, min(h, w) / 540, q if roto_pick else None)
+                    a = open_gaps(rgb, a, min(h, w) / 540, q if roto_pick else None,
+                                  bool(roto_pick) and roto_pick.get("loose", False))
                 rgb = clean_edges_fn(rgb, a)
             rgba.append(torch.cat([rgb, a[..., None]], -1).cpu())
             alphas.append(a.cpu())

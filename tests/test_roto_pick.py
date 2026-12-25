@@ -284,3 +284,15 @@ def test_switched_off_changes_nothing(rp):
     img = torch.rand(3, 20, 30, 3)
     out = rp.RotoPick().pick(img, None, None, False, "person", "", 0, "auto", 0.4, 8)
     assert out["result"][0] is img and out["ui"]["rotopick"][0] == {"off": True}
+
+
+def test_wall_between_curls_is_cut_only_when_the_pick_is_hair(rp):
+    rgb = torch.zeros(1, 160, 160, 3) + torch.tensor([.88, .74, .62])                    # cream wall
+    rgb[:, 20:140, 40:120] = torch.tensor([.25, .15, .10])                               # dark hair
+    alpha = torch.zeros(1, 160, 160)
+    alpha[:, 20:140, 40:120] = 1.0
+    rgb[:, 60:66, 60:66] = torch.tensor([.88, .74, .62])                                 # the wall seen through the hair
+    rgb[:, 90:96, 60:66] = torch.tensor([.55, .38, .28])                                 # a shiny strand
+    hair, person = rp.open_gaps(rgb, alpha, loose=True), rp.open_gaps(rgb, alpha)
+    assert hair[0, 62, 62] < 0.1 and person[0, 62, 62] == 1                              # a white button stays on a person
+    assert hair[0, 92, 62] > 0.95 and hair[0, 120, 80] == 1
