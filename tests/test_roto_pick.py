@@ -89,6 +89,12 @@ def test_a_hand_claimed_by_both_goes_to_the_one_it_does_not_lie_on(rp):
     assert p[0][hand].all() and not q[0][hand].any()
 
 
+def test_specks_go_small_real_parts_stay(rp):
+    m = disc(400, 600, 200, 200, 100) | disc(400, 600, 500, 100, 12) | disc(400, 600, 450, 350, 2)
+    out = rp.drop_specks(torch.from_numpy(m[None]))[0].numpy()
+    assert not out[340:360, 440:460].any() and out[disc(400, 600, 500, 100, 12)].all() and out[disc(400, 600, 200, 200, 100)].all()
+
+
 def test_owners_work_the_same_at_full_size(rp):
     h, w = 720, 1200
     me, hand = disc(h, w, 360, 360, 270), disc(h, w, 420, 360, 60)

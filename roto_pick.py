@@ -227,9 +227,9 @@ def match(tracks, finds, least=0.5):
 
 def search_clip(model, conds, images, confidence, fine=(), size=288):
     """look for every term on every frame, reading each frame only once (the reading is the slow part).
-    yields {term: (masks (n,H,W) bool cpu, small masks (n,size,size) bool cpu, scores)}. Finds below `confidence` (down
-    to 60 % of it) are returned too: they only count for things already being followed.
-    fine: terms whose outlines get a second, close-up look (one more reading per find)."""
+    yields {term: (outline([i, ..]) -> (H,W) bool cpu, small masks (n,size,size) bool cpu, scores)}. Finds below `confidence`
+    (down to 60 % of it) are returned too: they only count for things already being followed.
+    fine: terms whose outlines get a second, close-up look (one more reading, only for the finds that are used)."""
     import comfy.model_management as mm
     import comfy.utils
     sam = _sam()
@@ -245,6 +245,16 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
         words[t] = (resize(emb), mask)
     n, h, w = images.shape[:3]
     bar = comfy.utils.ProgressBar(n)
+
+    def outline(image, logits, boxes, close):
+        def get(ids):
+            """the finds `ids` as one mask, with one close-up look for all of them together"""
+            one = logits[ids].amax(0)
+            if close:
+                box = torch.cat([boxes[ids][:, :2].amin(0), boxes[ids][:, 2:].amax(0)]) * torch.tensor([w, h, w, h], device=dev)
+                return (sam._refine_mask(net, image, one.to(dt), box, h, w, dev, dt, 1)[0] > 0.5).cpu()
+            return (F.interpolate(one[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0).cpu()
+        return get
     for f in range(n):
         x = comfy.utils.common_upscale(images[f:f + 1, ..., :3].movedim(-1, 1), 1008, 1008, "bilinear", crop="disabled")
         seen = bb.trunk(x.to(dev, dt))
@@ -255,18 +265,14 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
             keep = (p > confidence * 0.6).nonzero()[:, 0]
             keep = keep[p[keep].argsort(descending=True)][:24]
             logits = r["masks"][0][keep].float()
-            big = F.interpolate(logits[:, None], size=(h, w), mode="bilinear", align_corners=False)[:, 0] > 0
-            if t in fine and len(keep):
-                box = r["boxes"][0][keep].float() * torch.tensor([w, h, w, h], device=dev)
-                big = torch.stack([sam._refine_mask(net, images[f], r["masks"][0][k], box[i], h, w, dev, dt, 1)[0] > 0.5
-                                   if float(p[k]) >= confidence else big[i] for i, k in enumerate(keep.tolist())])
             small = F.interpolate(logits[:, None], size=(size, size), mode="bilinear", align_corners=False)[:, 0] > 0
             good = [i for i in range(len(keep)) if bool(small[i].any())]
             kept = []
             for i in good:                       # the same thing found twice
                 if all(float((small[i] & small[k]).sum()) <= 0.6 * float((small[i] | small[k]).sum()) for k in kept):
                     kept.append(i)
-            out[t] = (big[kept].cpu(), small[kept].cpu(), p[keep][kept].cpu())
+            out[t] = (outline(images[f], logits[kept], r["boxes"][0][keep][kept].float(), t in fine),
+                      small[kept].cpu(), p[keep][kept].cpu())
         bar.update(1)
         yield out
 
@@ -303,35 +309,66 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
     up = lambda m: F.interpolate(m[None, None].float(), size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0.5
     conds = {t: _cond(clip, t, 24) for t in by_term if t is not None}
     order = list(range(at, n)) + list(range(at - 1, -1, -1))        # from the pick frame outwards: `last` stays valid
-    last = {}
+    # where each picked part is on the pick frame
+    last, gone = {t: F.interpolate(torch.stack([objs[i][1] for i in by_term[t]]).any(0)[None, None].float(), size=(size, size),
+                                   mode="area")[0, 0] > 0.4 for t in fine if t in by_term and t not in mixed}, {}
     for k, found in zip(order, search_clip(model, conds, images[order] if at else images, confidence, fine, size)):
         if at and k == at - 1:
-            last = dict(first)
+            last, gone = dict(first), {}
         for t, ids in by_term.items():
-            big, small, score = found[t] if t is not None else (None, torch.zeros((0, size, size), dtype=torch.bool), [])
+            outline, small, score = found[t] if t is not None else (None, torch.zeros((0, size, size), dtype=torch.bool), [])
             sure = [i for i in range(len(small)) if float(score[i]) >= confidence]
             if t not in mixed:                                     # all picked or all hidden: no need to know who
                 old = last.get(t)
-                use = [i for i in range(len(small)) if i in sure or
-                       (old is not None and float((small[i] & old).sum()) > 0.5 * float(small[i].sum()))]
+                if t not in fine or old is None:
+                    use = sure
+                else:                                              # a picked part goes on from where it was: a second
+                    near = grow(old[None], size // 40)[0] > 0      # "tattoo" showing up elsewhere is a mistake
+                    use = [i for i in range(len(small)) if float((small[i] & near).sum()) > 0.5 * float(small[i].sum())]
+                    gone[t] = 0 if use else gone.get(t, 0) + 1
+                    if gone[t] > 12 and sure:                      # really lost (hidden for a while): the best find
+                        use = sure[:len(ids)]
                 if use:
-                    (pick if ids[0] in picked else hide)[k] |= big[use].any(0)
+                    (pick if ids[0] in picked else hide)[k] |= outline(use)
                     last[t] = small[use].any(0)
                 continue
             mine = tr[k, [who.index(i) for i in ids]]
             pairs = match(mine, small)
-            for a, i in enumerate(ids):
-                if a in pairs:
-                    (pick if i in picked else hide)[k] |= big[pairs[a]]
-                elif bool(mine[a].any()):
-                    (pick if i in picked else hide)[k] |= up(mine[a])
+            for out, side in ((pick, True), (hide, False)):
+                here = [a for a, i in enumerate(ids) if (i in picked) == side]
+                paired = [pairs[a] for a in here if a in pairs]
+                if paired:
+                    out[k] |= outline(paired)
+                for a in here:
+                    if a not in pairs and bool(mine[a].any()):
+                        out[k] |= up(mine[a])
             known = mine.any(0)
             for b in sure:                                         # somebody new
                 if b not in pairs.values() and float((small[b] & known).sum()) < 0.3 * max(float(small[b].sum()), 1.0):
-                    hide[k] |= big[b]
+                    hide[k] |= outline([b])
         if k == at:
             first = dict(last)
     return steady(pick), steady(hide)
+
+
+def drop_specks(m, share=0.004):
+    """islands smaller than `share` of the frame's mask are SAM noise, not a part of anything. (B,H,W) bool cpu"""
+    from scipy import ndimage as nd
+    h = m.shape[1]
+    k = max(1, round(h / 360))
+    small = (F.max_pool2d(m[:, None].float(), k, ceil_mode=True)[:, 0] > 0).numpy()
+    out = m.clone()
+    for t in range(len(m)):
+        lab, c = nd.label(small[t], structure=np.ones((3, 3)))
+        if c < 2:
+            continue
+        size = np.bincount(lab.ravel())
+        size[0] = 0
+        bad = np.nonzero((size > 0) & (size < share * size.sum()))[0]
+        if len(bad):
+            gone = torch.from_numpy(np.isin(lab, bad)).repeat_interleave(k, 0).repeat_interleave(k, 1)
+            out[t] &= ~gone[:h, :m.shape[2]]
+    return out
 
 
 def steady(m):
@@ -602,6 +639,7 @@ class RotoPick:
         p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine, kind == WHOLE)
         t2 = time.time()
         pick, hide = self._owners(p, q) if kind == WHOLE else (p, q & ~p)
+        pick = drop_specks(pick)
         t3 = time.time()
         px = h / 544.0
         view = images if kind == SURFACE else build_view(images, pick, hide, round(hide_margin * px))
