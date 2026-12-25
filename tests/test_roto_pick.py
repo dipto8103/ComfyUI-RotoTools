@@ -64,12 +64,38 @@ def test_a_stray_hand_goes_back_but_a_real_arm_in_front_stays(rp):
     h, w = 120, 200
     me = disc(h, w, 60, 60, 45)
     hand = disc(h, w, 60, 60, 10)
-    other = disc(h, w, 160, 60, 30)
+    other = disc(h, w, 175, 60, 22)
     arm = np.zeros((h, w), bool)
-    arm[80:92, 70:160] = True                                          # reaches over me from the other one's body
+    arm[70:80, 100:170] = True                                          # reaches over me from the other one's body
     pick, rival = rp.give_back_strays((me & ~disc(h, w, 60, 60, 13) & ~arm)[None].copy(), (other | hand | arm)[None].copy())
     assert pick[0][hand].all() and not rival[0][hand].any()            # even with an unlabelled gap around it
     assert rival[0][arm].all() and not pick[0][arm].any()
+    near = np.zeros((h, w), bool)
+    near[50:70, 60:80] = True                                          # a detached hand, but close to its own body
+    body = np.zeros((h, w), bool)
+    body[40:80, 100:140] = True
+    pick, rival = rp.give_back_strays((disc(h, w, 60, 60, 36) & ~near)[None].copy(), (near | body)[None].copy())
+    assert rival[0][near].all()
+
+
+def test_a_hand_claimed_by_both_goes_to_the_one_it_does_not_lie_on(rp):
+    h, w = 120, 200
+    me, hand = disc(h, w, 60, 60, 45), disc(h, w, 70, 60, 10)
+    other = disc(h, w, 160, 60, 30)
+    other[55:65, 78:140] = True                                        # the arm to the hand on my shoulder
+    p, q = rp.settle_overlaps(me[None].copy(), (other | hand)[None].copy())
+    assert q[0][hand].all() and not p[0][hand].any() and not (p & q).any()
+    p, q = rp.settle_overlaps((other | hand)[None].copy(), me[None].copy())     # the same shot, the other one picked
+    assert p[0][hand].all() and not q[0][hand].any()
+
+
+def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):
+    a, b, c = (torch.from_numpy(disc(60, 120, x, 30, 14)) for x in (20, 60, 100))
+    shifted = torch.from_numpy(disc(60, 120, 63, 31, 14))
+    assert rp.match(torch.stack([a, b]), torch.stack([c, shifted, a])) == {0: 2, 1: 1}
+    assert rp.match(torch.stack([a]), torch.zeros((0, 60, 120), dtype=torch.bool)) == {}
+    clip = torch.stack([a, a, b, a, a])
+    assert all(torch.equal(f, a) for f in rp.steady(clip))
 
 
 def test_kind_is_guessed(rp):
@@ -115,6 +141,7 @@ def test_sky_is_cut_around_the_person_by_ltx(rp):
     pick = {"pick": torch.from_numpy(sky & (person < .3))[None], "hide": torch.zeros(1, h, w, dtype=torch.bool), "kind": rp.SURFACE, "px": 1.0}
     al = rp.RotoFinish().finish(torch.from_numpy(img)[None].float(), torch.from_numpy(np.repeat(person[None, ..., None], 3, -1)), False, 1.0, 0.0, pick)[1][0].numpy()
     assert al[5:30, 5:155].min() > 0.95 and al[85:, :30].max() < 0.05 and al[70, 80] < 0.02
+    assert al[72:, :].max() < 0.1                                      # it does not creep down around the person
 
 
 def test_switched_off_changes_nothing(rp):

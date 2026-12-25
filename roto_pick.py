@@ -126,7 +126,7 @@ def find_objects(model, clip, frame, term, confidence, limit=24):
     """everything called `term` in one frame (1,H,W,3): list of (H,W) bool, best first"""
     sam = _sam()
     # "term:N" asks for up to N finds. Never ":1": ComfyUI then sends the text "term:1" itself to SAM.
-    cond = clip.encode_from_tokens_scheduled(clip.tokenize("%s:%d" % (term, max(2, limit))))
+    cond = _cond(clip, term, limit)
     if presence(model, frame, cond) < 0.3:
         return []
     masks = _result(sam.SAM3_Detect.execute(model=model, image=frame, conditioning=cond, threshold=confidence,
@@ -170,34 +170,180 @@ def segment_points(model, frame, pos, neg):
     return m[0] > 0.5
 
 
+def _cond(clip, term, limit):
+    return clip.encode_from_tokens_scheduled(clip.tokenize("%s:%d" % (term, max(2, limit))))
+
+
 def track(model, images, masks, at):
     """follow objects (list of H,W bool on frame `at`) through the clip, forwards and backwards.
-    Returns a function group(indices) -> (B,H,W) bool cpu mask of those objects together."""
+    Returns (B, objects, h, w) bool at SAM's own (small) mask size."""
+    from comfy.ldm.sam3.tracker import unpack_masks
     sam = _sam()
     init = torch.stack([m.float().cpu() for m in masks])
-    n = images.shape[0]
-    fwd = _result(sam.SAM3_VideoTrack.execute(images=images[at:], model=model, initial_mask=init, max_objects=0))[0]
-    back = None
-    if at > 0:
-        back = _result(sam.SAM3_VideoTrack.execute(images=images[:at + 1].flip(0), model=model, initial_mask=init,
-                                                   max_objects=0))[0]
 
-    def group(idx):
-        if not idx:
-            return torch.zeros(images.shape[:3], dtype=torch.bool)
-        s = ",".join(str(i) for i in idx)
-        m = _result(sam.SAM3_TrackToMask.execute(track_data=fwd, object_indices=s))[0].cpu() > 0.5
-        if back is not None:
-            b = _result(sam.SAM3_TrackToMask.execute(track_data=back, object_indices=s))[0].cpu() > 0.5
-            m = torch.cat([b.flip(0)[:at], m], 0)
-        return m[:n]
-    return group
+    def run(clip):
+        packed = _result(sam.SAM3_VideoTrack.execute(images=clip, model=model, initial_mask=init,
+                                                     max_objects=0))[0]["packed_masks"]
+        if packed is None:
+            raise RuntimeError("Roto Pick: SAM lost everything right after the pick frame. Try another pick_frame.")
+        m = unpack_masks(packed)[:, :len(masks)].float()
+        # the tracker's unsure areas come out as a fine grid of dots: decide by the neighbourhood instead
+        return torch.stack([blur(f, 1.2) > 0.5 for f in m]).cpu()
+    out = run(images[at:])
+    if at > 0:
+        out = torch.cat([run(images[:at + 1].flip(0)).flip(0)[:at], out], 0)
+    return out
+
+
+def match(tracks, finds, least=0.35):
+    """pair tracked objects with what SAM finds on the same frame, best overlap first. Both (n,h,w) bool."""
+    if not len(tracks) or not len(finds):
+        return {}
+    a, b = tracks.flatten(1).float(), finds.flatten(1).float()
+    inter = a @ b.T
+    iou = inter / (a.sum(1)[:, None] + b.sum(1)[None] - inter).clamp_min(1)
+    pairs = {}
+    while True:
+        v, k = iou.flatten().max(0)
+        if float(v) < least:
+            return pairs
+        i, j = int(k) // iou.shape[1], int(k) % iou.shape[1]
+        pairs[i] = j
+        iou[i], iou[:, j] = -1, -1
+
+
+def search_clip(model, conds, images, confidence, fine=(), size=288):
+    """look for every term on every frame, reading each frame only once (the reading is the slow part).
+    yields {term: (masks (n,H,W) bool cpu, small masks (n,size,size) bool cpu, scores)}. Finds below `confidence` (down
+    to 60 % of it) are returned too: they only count for things already being followed.
+    fine: terms whose outlines get a second, close-up look (one more reading per find)."""
+    import comfy.model_management as mm
+    import comfy.utils
+    sam = _sam()
+    mm.load_model_gpu(model)
+    dev, dt = mm.get_torch_device(), model.model.get_dtype()
+    net = model.model.diffusion_model
+    det = net.detector
+    bb = det.backbone["vision_backbone"]
+    resize = det.backbone["language_backbone"]["resizer"]
+    words = {}
+    for t, c in conds.items():
+        emb, mask, _ = sam._extract_text_prompts(c, dev, dt)[0]
+        words[t] = (resize(emb), mask)
+    n, h, w = images.shape[:3]
+    bar = comfy.utils.ProgressBar(n)
+    for f in range(n):
+        x = comfy.utils.common_upscale(images[f:f + 1, ..., :3].movedim(-1, 1), 1008, 1008, "bilinear", crop="disabled")
+        seen = bb.trunk(x.to(dev, dt))
+        out = {}
+        for t, (emb, mask) in words.items():
+            r = det.forward_from_trunk(seen, emb, mask)
+            p = r["scores"][0].float().sigmoid().flatten()
+            keep = (p > confidence * 0.6).nonzero()[:, 0]
+            keep = keep[p[keep].argsort(descending=True)][:24]
+            logits = r["masks"][0][keep].float()
+            big = F.interpolate(logits[:, None], size=(h, w), mode="bilinear", align_corners=False)[:, 0] > 0
+            if t in fine and len(keep):
+                box = r["boxes"][0][keep].float() * torch.tensor([w, h, w, h], device=dev)
+                big = torch.stack([sam._refine_mask(net, images[f], r["masks"][0][k], box[i], h, w, dev, dt, 1)[0] > 0.5
+                                   if float(p[k]) >= confidence else big[i] for i, k in enumerate(keep.tolist())])
+            small = F.interpolate(logits[:, None], size=(size, size), mode="bilinear", align_corners=False)[:, 0] > 0
+            good = [i for i in range(len(keep)) if bool(small[i].any())]
+            kept = []
+            for i in good:                       # the same thing found twice
+                if all(float((small[i] & small[k]).sum()) <= 0.6 * float((small[i] | small[k]).sum()) for k in kept):
+                    kept.append(i)
+            out[t] = (big[kept].cpu(), small[kept].cpu(), p[keep][kept].cpu())
+        bar.update(1)
+        yield out
+
+
+def follow(model, clip, images, objs, at, picked, confidence, fine=()):
+    """(B,H,W) bool masks of the picked and of the hidden objects through the whole clip.
+    objs: [(term or None, mask on frame `at`)]. SAM's tracker knows WHO is who, but its outlines drift within seconds
+    (hair leaks onto the face); looking for the word on every frame gives clean outlines but no identity. So: outlines
+    from the search, identity from the tracker, and the tracker only runs when some things of a kind are picked and
+    others are not (or were clicked). Something that enters later is hidden, or picked when all of its kind are."""
+    n, h, w = images.shape[:3]
+    by_term = {}
+    for i, (t, _) in enumerate(objs):
+        by_term.setdefault(t, []).append(i)
+    mixed = [t for t, ids in by_term.items() if t is None or 0 < sum(i in picked for i in ids) < len(ids)]
+    who = [i for t in mixed for i in by_term[t]]
+    tr = track(model, images, [objs[i][1] for i in who], at) if who else None
+    size = tr.shape[-1] if tr is not None else 288
+    pick, hide = torch.zeros((n, h, w), dtype=torch.bool), torch.zeros((n, h, w), dtype=torch.bool)
+    up = lambda m: F.interpolate(m[None, None].float(), size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0.5
+    conds = {t: _cond(clip, t, 24) for t in by_term if t is not None}
+    order = list(range(at, n)) + list(range(at - 1, -1, -1))        # from the pick frame outwards: `last` stays valid
+    last = {}
+    for k, found in zip(order, search_clip(model, conds, images[order] if at else images, confidence, fine, size)):
+        if at and k == at - 1:
+            last = dict(first)
+        for t, ids in by_term.items():
+            big, small, score = found[t] if t is not None else (None, torch.zeros((0, size, size), dtype=torch.bool), [])
+            sure = [i for i in range(len(small)) if float(score[i]) >= confidence]
+            if t not in mixed:                                     # all picked or all hidden: no need to know who
+                old = last.get(t)
+                use = [i for i in range(len(small)) if i in sure or
+                       (old is not None and float((small[i] & old).sum()) > 0.5 * float(small[i].sum()))]
+                if use:
+                    (pick if ids[0] in picked else hide)[k] |= big[use].any(0)
+                    last[t] = small[use].any(0)
+                continue
+            mine = tr[k, [who.index(i) for i in ids]]
+            pairs = match(mine, small)
+            for a, i in enumerate(ids):
+                if a in pairs:
+                    (pick if i in picked else hide)[k] |= big[pairs[a]]
+                elif bool(mine[a].any()):
+                    (pick if i in picked else hide)[k] |= up(mine[a])
+            known = mine.any(0)
+            for b in sure:                                         # somebody new
+                if b not in pairs.values() and float((small[b] & known).sum()) < 0.3 * max(float(small[b].sum()), 1.0):
+                    hide[k] |= big[b]
+        if k == at:
+            first = dict(last)
+    return steady(pick), steady(hide)
+
+
+def steady(m):
+    """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours"""
+    if len(m) < 3:
+        return m
+    v = m[:-2].to(torch.uint8) + m[1:-1].to(torch.uint8) + m[2:].to(torch.uint8)
+    return torch.cat([m[:1], v >= 2, m[-1:]], 0)
+
+
+def settle_overlaps(pick, rival):
+    """What SAM gives to both (a hand on somebody's shoulder): the outline of a body includes what lies on it, the
+    outline of a hand does not include the body under it. So a shared piece belongs to the one it is LESS surrounded
+    by. (B,H,W) numpy bool; changes both in place, they no longer overlap afterwards."""
+    from scipy import ndimage as nd
+    for t in range(len(pick)):
+        both = pick[t] & rival[t]
+        if not both.any():
+            continue
+        lab, _ = nd.label(both)
+        size = np.bincount(lab.ravel())
+        for c, box in enumerate(nd.find_objects(lab), 1):
+            y0, y1 = max(box[0].start - 8, 0), box[0].stop + 8
+            x0, x1 = max(box[1].start - 8, 0), box[1].stop + 8
+            m = lab[y0:y1, x0:x1] == c
+            theirs = False
+            if size[c] >= 30:
+                ring = nd.binary_dilation(m, iterations=6) & ~m
+                p, r = pick[t, y0:y1, x0:x1], rival[t, y0:y1, x0:x1]
+                theirs = (p & ~r)[ring].mean() > (r & ~p)[ring].mean() + 0.1
+            (pick if theirs else rival)[t, y0:y1, x0:x1][m] = False
+    return pick, rival
 
 
 def give_back_strays(pick, rival, share=0.6):
     """SAM sometimes gives a hand of the pick to somebody else. A piece of a rival that is cut off from that rival's
-    body and whose labelled neighbourhood is mostly the pick goes back to the pick. (There is often an unlabelled gap
-    around such a piece.) (B,H,W) numpy bool; changes both in place."""
+    body, far away from it, and whose labelled neighbourhood is mostly the pick goes back to the pick. (There is often
+    an unlabelled gap around such a piece.) A piece NEAR that body stays theirs: it is a real hand reaching over the
+    pick, its arm hidden behind something. (B,H,W) numpy bool; changes both in place."""
     from scipy import ndimage as nd
     for t in range(len(pick)):
         lab, n = nd.label(rival[t])
@@ -205,7 +351,7 @@ def give_back_strays(pick, rival, share=0.6):
             continue
         size = np.bincount(lab.ravel())
         size[0] = 0
-        main = int(size.argmax())
+        main, away = int(size.argmax()), None
         for c, box in enumerate(nd.find_objects(lab), 1):
             if c == main or box is None:
                 continue
@@ -215,7 +361,12 @@ def give_back_strays(pick, rival, share=0.6):
             ring = nd.binary_dilation(m, iterations=12) & ~m
             mine = float(pick[t, y0:y1, x0:x1][ring].mean()) if ring.any() else 0.0
             body = float((lab[y0:y1, x0:x1] == main)[ring].mean()) if ring.any() else 0.0
-            if size[c] < 30 or (mine > 0.15 and mine / max(mine + body, 1e-6) > share):
+            yes = size[c] < 30 or (mine > 0.15 and mine / max(mine + body, 1e-6) > share)
+            if yes and size[c] >= 30:
+                if away is None:
+                    away = nd.distance_transform_edt(lab != main)
+                yes = float(away[y0:y1, x0:x1][m].min()) > 1.5 * math.sqrt(float(size[c]))
+            if yes:
                 rival[t, y0:y1, x0:x1][m] = False
                 pick[t, y0:y1, x0:x1][m] = True
     return pick, rival
@@ -280,8 +431,11 @@ def clean_edges(rgb, alpha, solid=0.97, keep_light=0.18):
     behind, _ = spread(x, back)
     own = torch.where(has > 0, own, x)
     unmixed = ((x - (1 - a) * behind) / a.clamp_min(0.05)).clamp(0, 1)
-    unmixed = torch.minimum(torch.maximum(unmixed, own - keep_light), own + keep_light)
-    k = ((a - 0.25) / 0.6).clamp(0, 1)
+    # Thin or small things have hardly any solid part next to them, so `own` can come from somewhere else (dark hair of
+    # a small person took the colour of the face). The more solid a pixel is, the more it may differ from `own`.
+    room = keep_light + 0.9 * ((a - 0.45) / 0.45).clamp(0, 1)
+    unmixed = torch.minimum(torch.maximum(unmixed, own - room), own + room)
+    k = ((a - 0.2) / 0.4).clamp(0, 1)
     return torch.where(core > 0, x, own * (1 - k) + unmixed * k).clamp(0, 1).movedim(1, -1)
 
 
@@ -294,6 +448,19 @@ def follow_picture(mask, rgb, r=5, eps=1e-4):
     a = (box(g * m) - mg * mm_) / (box(g * g) - mg * mg + eps)
     b = mm_ - a * mg
     return (box(a) * g + box(b))[:, 0].clamp(0, 1)
+
+
+def fill_missed(alpha, pick, rgb, px):
+    """LTX only mattes what it reads as a subject: a thin pole or a flat patch can stay empty or half clear. Where the
+    pick is mostly missing from the matte over an area, SAM's shape (fitted to the picture's edges) is used."""
+    p = pick.float()
+    s = 9 * px
+    cover = blur(alpha * p, s) / blur(p, s).clamp_min(1e-3)
+    k = ((0.75 - cover) / 0.3).clamp(0, 1) * (blur(p, s) > 1e-3)
+    if not bool((k > 0).any()):
+        return alpha
+    shape = follow_picture(p, rgb, r=max(2, round(2.5 * px))) * (grow(pick, max(1, round(2 * px))) > 0)
+    return torch.maximum(alpha, shape * k)
 
 
 # ---------------------------------------------------------------- nodes
@@ -388,21 +555,19 @@ class RotoPick:
             [m.cpu() for m in find_objects(sam_model, sam_clip, frame, "person", 0.4)]
         if kind == "auto":
             kind = self._guess_kind([items[i][0] for i in chosen], pick0, people)
-        objs, group_pick, group_hide = [m for _, m in items], list(chosen), []
-        for i in range(len(items)):
-            if i not in chosen:
-                group_hide.append(i)
-        for m in people + [m.cpu() for t in split_terms(also_hide)
-                           for m in find_objects(sam_model, sam_clip, frame, t, confidence)]:
-            same = [i for i, o in enumerate(objs) if float((o & m).sum()) > 0.7 * float((o | m).sum())]
-            if not same:
-                objs.append(m)
-                group_hide.append(len(objs) - 1)
-        group = track(sam_model, images, objs, at)
-        p = group(group_pick).numpy()
-        q = group(group_hide).numpy() & ~p if group_hide else np.zeros_like(p)
-        if kind == WHOLE and group_hide:
+        objs = [(None if t == "clicked" else t, m) for t, m in items]
+        for t, m in [("person", m) for m in people] + [(t, m.cpu()) for t in split_terms(also_hide)
+                                                       for m in find_objects(sam_model, sam_clip, frame, t, confidence)]:
+            if not any(float((o & m).sum()) > 0.7 * float((o | m).sum()) for _, o in objs):
+                objs.append((t, m))
+        picked = set(chosen)
+        fine = {objs[i][0] for i in picked if objs[i][0]} if kind == PART else ()
+        p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine)
+        p, q = p.numpy(), q.numpy()
+        if kind == WHOLE and q.any():
+            p, q = settle_overlaps(p, q)
             p, q = give_back_strays(p, q)
+        q &= ~p
         pick, hide = torch.from_numpy(p), torch.from_numpy(q)
         px = h / 544.0
         view = images if kind == SURFACE else build_view(images, pick, hide, round(hide_margin * px))
@@ -478,11 +643,13 @@ class RotoFinish:
                 "clear_below": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 0.5, "step": 0.01,
                                           "tooltip": "Matte values below this become fully clear (removes faint haze)."}),
             },
-            "optional": {"roto_pick": ("ROTO_PICK", {"tooltip": "From Roto Pick. Not connected or switched off: LTX's matte "
+            "optional": {"fill_missing": ("BOOLEAN", {"default": True, "tooltip": "Where LTX left a picked thing empty (thin "
+                                                                                 "poles, flat patches), use SAM's shape."}),
+                         "roto_pick": ("ROTO_PICK", {"tooltip": "From Roto Pick. Not connected or switched off: LTX's matte "
                                                                 "as it is."})},
         }
 
-    def finish(self, original, ltx_matte, clean_edges, solid_above, clear_below, roto_pick=None):
+    def finish(self, original, ltx_matte, clean_edges, solid_above, clear_below, roto_pick=None, fill_missing=True):
         dev = _device()
         n, h, w = original.shape[:3]
         if ltx_matte.shape[0] < n or ltx_matte.shape[1:3] != original.shape[1:3]:
@@ -502,6 +669,8 @@ class RotoFinish:
                 else:
                     reach = (60 if roto_pick["kind"] == WHOLE else 24) * px
                     a = a * belongs(p, q, reach, 1.0 * px)
+                    if fill_missing:
+                        a = fill_missed(a, p, rgb, px)
             if clean_edges:
                 rgb = clean_edges_fn(rgb, a)
             rgba.append(torch.cat([rgb, a[..., None]], -1).cpu())
@@ -512,11 +681,16 @@ class RotoFinish:
     def _surface(rgb, pick, foreground, px):
         """sky, floor ...: SAM's area following the picture's own edges; where a person stands in front, the inverse of
         LTX's matte of that person, so hair against the sky stays hair"""
-        soft = follow_picture(pick.float(), rgb, r=max(2, round(5 * px)))
-        near = blur((grow(pick, round(10 * px)) > 0).float(), 2 * px)
-        fg = blur((grow(foreground > 0.5, round(14 * px)) > 0).float(), 3 * px)       # around the people
-        wide = blur((grow(pick, round(24 * px)) > 0).float(), 3 * px)
-        return (soft * near * (1 - fg) + (1 - foreground) * wide * fg).clamp(0, 1)
+        soft = follow_picture(pick.float(), rgb, r=max(2, round(3 * px))) * (grow(pick, round(6 * px)) > 0)
+        around = grow(foreground > 0.05, round(5 * px)) > 0              # the people and a narrow strip along them
+        # in that strip SAM's own cut is too rough: a pixel is sky / floor when it is nearer to the sky / floor than
+        # to anything else that is not the person (the wall above the floor)
+        # (thin leftovers are strands of hair that LTX judges better, not a wall)
+        r = max(2, round(7 * px))
+        other = grow(grow(~pick & ~around, -r), r) > 0
+        mine = belongs(pick, other & ~pick, 40 * px, 1.0 * px)
+        k = blur(around.float(), 2 * px)
+        return (soft * (1 - k) + (1 - foreground) * mine * k).clamp(0, 1)
 
 
 clean_edges_fn = clean_edges      # the node's switch has the same name as the function
