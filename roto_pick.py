@@ -958,7 +958,9 @@ class RotoPick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
         t0, sam_id = time.time(), id(getattr(sam_model, "model", sam_model))
         sam_model = _loaded(sam_model)
-        first = min(max(pick_frame, 0), n - 1)
+        # somebody was clicked on a frame before anything was searched: start there, everybody on it is followed in one go
+        middle = [f for _p, _n, f, fresh, _e in self._clicked(clicks, pick_frame) if fresh == 1]
+        first = min(max(middle[0] if middle else pick_frame, 0), n - 1)
         terms = split_terms(find)
         # ---- find and number, left to right inside each term. Nothing there on that frame (in a batch the same frame
         # number is used for every shot): look on a few others

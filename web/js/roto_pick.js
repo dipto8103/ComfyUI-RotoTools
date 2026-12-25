@@ -156,6 +156,7 @@ function setupNode(node) {
     // the clicks the last run has turned into numbers become plain numbers in `keep`
     function settle(d) {
         if (!d?.clicks || !clicks().some((c) => c[4])) return;
+        set("pick_frame", d.at);                 // the numbers were given from this frame
         set("keep", d.chosen.length === d.names.length ? "" : d.chosen.join(","));
         set("clicks", d.clicks.length ? JSON.stringify(d.clicks) : "");
     }

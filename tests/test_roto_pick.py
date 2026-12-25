@@ -364,6 +364,7 @@ def test_somebody_clicked_in_the_middle_is_followed_to_the_start_and_the_end(rp,
     got = run("[[0.75,0.5,1,15,1,0]]")                                  # B, who comes in on frame 10
     pick, ui = got["result"][1]["pick"], got["ui"]["rotopick"][0]
     assert ui["chosen"] == [2] and ui["clicks"] == [] and ui["names"] == ["person", "person"]       # the number B has anyway
+    assert calls == [15] and ui["ats"] == [15, 15]                      # one go, from the clicked frame
     assert float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum()) and not bool((pick & a).any())
     pick = run("[[0.2,0.5,1,15,1,0]]")["result"][1]["pick"]             # A: there from the first to the last frame
     assert all(float((pick[k] & a[k]).sum()) > 0.9 * float(a[k].sum()) for k in range(len(a))) and not bool((pick & b).any())
@@ -372,7 +373,7 @@ def test_somebody_clicked_in_the_middle_is_followed_to_the_start_and_the_end(rp,
     c[85:95, 40:55] = True
     monkeypatch.setattr(rp, "segment_points", lambda model, f, pos, neg: c)
     ui = run("[[0.5,0.93,1,15,2,1]]", "1", only_find=True)["ui"]["rotopick"][0]
-    assert ui["names"][-1] is None and ui["chosen"] == [1, 3] and ui["clicks"] == [[0.5, 0.93, 1, 15]]
+    assert calls.count(15) >= 1 and ui["names"][-1] is None and ui["chosen"] == [1, 3] and ui["clicks"] == [[0.5, 0.93, 1, 15]]
 
 
 def test_every_frame_can_be_scrubbed(rp, monkeypatch, tmp_path):
