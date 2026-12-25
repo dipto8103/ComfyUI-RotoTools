@@ -3,7 +3,7 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-26
 ### Added
 - **Split Long Shot** and **Join Long Shot** (`image/roto`): a shot of more than 149 frames is cut into even parts that overlap by 9 frames, LTX rotos them one after the other in the same Run, and the mattes are blended back into one of the original length: one TGA zip, one review entry. Shorter shots go through untouched. Pick a person once: the pick counts for the whole shot. A run that fails or is stopped goes on after the last finished part when you press Run again.
 - **App Mode view**: in ComfyUI's App Mode a workflow can show the RotoTools panels large, one step at a time: Videos, Pick, Live, Review. The app opens Live and Review by itself during a run, shows what is running and how many videos wait, and has buttons to queue all videos, to empty the queue and to stop. Only for workflows that ask for it (`extra.rototools_app`, see the README).
