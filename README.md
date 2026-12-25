@@ -119,6 +119,8 @@ Long shots in one Run. LTX gets slow and runs out of memory on long clips, so Sp
 - `overlap`: neighbouring parts share this many frames (plus one); the matte is blended there, so the edge does not jump.
 - With Roto Pick, the person is followed through the whole shot before it is cut, so every part rotos the same person. With the pick switched off, LTX decides for each part on its own and may decide differently.
 - A shot three times as long takes about three times as long. The whole shot is still in memory while it runs.
+- When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run again with the same settings and it goes on from there.
+- If Windows runs out of memory, start ComfyUI with `--disable-pinned-memory` and close other big programs.
 
 ## Install
 

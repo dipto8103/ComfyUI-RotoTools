@@ -5,7 +5,7 @@ MAJOR = breaking change (renamed/removed node or input), MINOR = new node or bac
 
 ## [0.6.0] - Unreleased
 ### Added
-- **Split Long Shot** and **Join Long Shot** (`image/roto`): a shot of more than 149 frames is cut into even parts that overlap by 9 frames, LTX rotos them one after the other in the same Run, and the mattes are blended back into one of the original length: one TGA zip, one review entry. Shorter shots go through untouched. Pick a person once: the pick counts for the whole shot.
+- **Split Long Shot** and **Join Long Shot** (`image/roto`): a shot of more than 149 frames is cut into even parts that overlap by 9 frames, LTX rotos them one after the other in the same Run, and the mattes are blended back into one of the original length: one TGA zip, one review entry. Shorter shots go through untouched. Pick a person once: the pick counts for the whole shot. A run that fails or is stopped goes on after the last finished part when you press Run again.
 ### Changed
 - **Roto Pick** / **Roto Finish**: need less memory (no second copy of the finished clip), and when a long shot would fill the memory, big clips lie in a file in ComfyUI's temp folder, which disappears by itself.
 ### Fixed
