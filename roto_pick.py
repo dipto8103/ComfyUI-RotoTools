@@ -112,6 +112,26 @@ def _result(out):
     return out.result if hasattr(out, "result") else out
 
 
+_WHOLE_SAM = {}
+
+
+def _loaded(model):
+    """SAM as a model that sits on the graphics card in one piece. ComfyUI's newer way hands the weights over piece by
+    piece on every frame, which made following people several times slower. Same weights, same result."""
+    import weakref
+    try:
+        if not model.is_dynamic():
+            return model
+        inner, whole = _WHOLE_SAM.get("of", (lambda: None, None))
+        if inner() is not model.model:
+            whole = model.clone(disable_dynamic=True)
+            _WHOLE_SAM["of"] = (weakref.ref(model.model), whole)
+        return whole
+    except Exception as e:      # an internal change in ComfyUI must not stop the roto
+        print("[RotoPick] SAM stays in ComfyUI's own loading mode:", e)
+        return model
+
+
 def split_terms(text):
     """'person, red car; hair' -> ['person', 'red car', 'hair']"""
     out = []
@@ -184,37 +204,161 @@ def _cond(clip, term, limit):
     return clip.encode_from_tokens_scheduled(clip.tokenize("%s:%d" % (term, max(2, limit))))
 
 
-def track(model, images, masks, at, newcomers=None):
-    """follow objects (list of H,W bool on frame `at`) through the clip, forwards and backwards.
-    newcomers: SAM conditioning of what to look out for on the way (people who walk in later).
-    Returns (B, objects, h, w) bool at SAM's own mask size, and (B,h,w) bool of all newcomers together."""
+def track(model, images, masks, at):
+    """follow objects (list of H,W bool on frame `at`) through the clip, back to the start and on to the end.
+    Returns (B, objects, h, w) bool at SAM's own mask size."""
     from comfy.ldm.sam3.tracker import unpack_masks
     sam = _sam()
     init = torch.stack([m.float().cpu() for m in masks])
     k, dev = len(masks), _device()
 
     def run(clip):
-        packed = _result(sam.SAM3_VideoTrack.execute(images=clip, model=model, initial_mask=init, conditioning=newcomers,
+        # without a text to look for: SAM would then overwrite the people it follows with what it finds, and in a hug
+        # that is one blob of two. find_cast looks for new people instead.
+        packed = _result(sam.SAM3_VideoTrack.execute(images=clip, model=model, initial_mask=init, conditioning=None,
                                                      detection_threshold=0.6, max_objects=0, detect_interval=4))[0]["packed_masks"]
         if packed is None:
             raise RuntimeError("Roto Pick: SAM lost everything right after the pick frame. Try another pick_frame.")
-        known, new = [], []
-        for f in packed:                      # one frame at a time: small memory
-            m = unpack_masks(f.to(dev)).float()
-            # the tracker's unsure areas come out as a fine grid of dots: decide by the neighbourhood instead
-            m = blur(m, 1.2) > 0.5
-            a, b = m[:k], m[k:]
-            known.append(a.cpu())
-            # a "newcomer" that is mostly people already followed is two of them hugging, not somebody new
-            own = a.any(0)
-            b = [x for x in b if bool(x.any()) and float((x & own).sum()) < 0.3 * float(x.sum())]
-            new.append((torch.stack(b).any(0) if b else torch.zeros_like(own)).cpu())
-        return torch.stack(known), torch.stack(new)
-    out, new = run(images[at:])
+        # one frame at a time: small memory. The tracker's unsure areas come out as a fine grid of dots: decide by the
+        # neighbourhood instead
+        return torch.stack([(blur(unpack_masks(f.to(dev)).float(), 1.2) > 0.5)[:k].cpu() for f in packed])
+    out = run(images[at:])
     if at > 0:
-        a, b = run(images[:at + 1].flip(0))
-        out, new = torch.cat([a.flip(0)[:at], out], 0), torch.cat([b.flip(0)[:at], new], 0)
-    return out, new
+        out = torch.cat([run(images[:at + 1].flip(0)).flip(0)[:at], out], 0)
+    return out
+
+
+class Cast:
+    """everything found anywhere in the clip, each followed through the whole of it. objs: [{term, at, mask}]; the
+    tracks are kept as bits (a clip of 121 frames with 10 people would be over 1 GB otherwise)"""
+
+    def __init__(self):
+        self.objs, self.bits, self.size = [], [], 0
+
+    def add(self, term, at, mask, tr):
+        self.size = tr.shape[-1]
+        self.objs.append({"term": term, "at": at, "mask": mask})
+        self.bits.append(np.packbits(tr.numpy(), axis=-1))
+
+    def one(self, i, frames=slice(None)):
+        return torch.from_numpy(np.unpackbits(self.bits[i][frames], axis=-1, count=self.size).astype(bool))
+
+    def tracks(self, ids):
+        out = torch.zeros((len(self.bits[0]), len(ids), self.bits[0].shape[1], self.size), dtype=torch.bool)
+        for k, i in enumerate(ids):
+            out[:, k] = self.one(i)
+        return out
+
+    def join(self, i, tr):
+        """tr is object i again (it had left the picture)"""
+        old = self.one(i)
+        self.bits[i] = np.packbits((old | (tr & ~old.any((1, 2))[:, None, None])).numpy(), axis=-1)
+
+    def seen(self, i):
+        """on which frames is it there? (B,) bool"""
+        return self.bits[i].any((1, 2))
+
+
+def more_people(model, clip, images, known, every=12):
+    """is there a frame with more people than `known`? (a quick look at every 12th)"""
+    for found in search_clip(model, {"person": _cond(clip, "person", 24)}, images[::every], 0.6):
+        _, small, score = found["person"]
+        if sum(float(x) >= 0.6 and float(m.sum()) > 0.0005 * m.numel() for m, x in zip(small, score)) > known:
+            return True
+    return False
+
+
+def find_cast(model, clip, images, seeds, own, extra, confidence, part_of=(), every=6):
+    """follow what was found on the pick frame, then look on every 6th frame for anything nobody is following yet
+    (somebody who comes in later) and follow that from its clearest frame back to the start and on to the end, until
+    nothing new is left. seeds: [(term, mask, at)]; own: the words to roto; extra: words that only get hidden (person,
+    also_hide); part_of: those of `own` that are parts of a person (hair, tattoo)."""
+    n, h, w = images.shape[:3]
+    terms = list(own) + [t for t in extra if t not in own]
+    cast = Cast()
+    for at in sorted({a for _, _, a in seeds}):
+        group = [(t, m) for t, m, a in seeds if a == at]
+        tr = track(model, images, [m for _, m in group], at)
+        for k, (t, m) in enumerate(group):
+            cast.add(t, at, m, tr[:, k])
+    idx = sorted(set(range(0, n, every)) | {n - 1})
+    small = lambda m, size: F.adaptive_max_pool2d(m[None].float(), size)[0] > 0
+    left = []                                    # [sample, term, small mask, score]
+    for k, found in enumerate(search_clip(model, {t: _cond(clip, t, 24) for t in terms}, images[idx], max(confidence, 0.5))):
+        for t, (_, sm, score) in found.items():
+            left += [[k, t, m, float(x)] for m, x in zip(sm, score) if float(m.sum()) > 0.0005 * m.numel()]
+    least = max(confidence, 0.5)
+    strong = [c for c in left if c[3] >= least]
+    cover = lambda i: {k: small(cast.one(i, slice(f, f + 1))[0], strong[0][2].shape[-2:]) for k, f in enumerate(idx)}
+    covers = [cover(i) for i in range(len(cast.objs))] if strong else []
+    overlap = lambda a, b: float((a & b).sum()) / max(float(a.sum()), 1.0)
+
+    def news():
+        out = []
+        for c in strong:
+            k, t, m, x = c
+            # something to roto is only covered by the same word, somebody to hide by anything
+            over = [cv[k] for cv, o in zip(covers, cast.objs) if o["term"] == t or (t not in own and o["term"] not in part_of)]
+            if over and overlap(m, torch.stack(over).any(0)) >= 0.3:
+                continue
+            if t in part_of:                     # a second "tattoo" on somebody whose tattoo is known is a mistake
+                mine = [i for i, o in enumerate(cast.objs) if o["term"] == t]
+                owner = max((overlap(m, covers[i][k]), i) for i, o in enumerate(cast.objs) if o["term"] not in part_of) \
+                    if any(o["term"] not in part_of for o in cast.objs) else (0, None)
+                if owner[0] < 0.5 or any(overlap(covers[j][q], covers[owner[1]][q]) > 0.5 for j in mine for q in range(len(idx))
+                                         if bool(covers[j][q].any())):
+                    continue
+            out.append(c)
+        # one unclear look is not enough: seen on two looks in a row, or very clear
+        return [c for c in out if c[3] >= 0.8 or any(abs(d[0] - c[0]) == 1 and d[1] == c[1] and overlap(c[2], d[2]) > 0.2 for d in out)]
+    for _ in range(12):
+        new = sorted(news(), key=lambda c: (c[1] in part_of, c[1] not in own, -c[3] * float(c[2].sum()) ** 0.5))    # people before parts
+        if not new:
+            break
+        k = new[0][0]
+        group = []
+        for c in new:
+            if c[0] == k and (c[1] in part_of) == (new[0][1] in part_of) and all(overlap(c[2], g[2]) < 0.5 for g in group):
+                group.append(c)
+        done = {id(c) for c in group}
+        strong = [c for c in strong if id(c) not in done]
+        for c in list(group):                    # "man" is somebody who was only known as a person to hide: now to roto
+            same = [i for i, o in enumerate(cast.objs) if c[1] in own and c[1] not in part_of and o["term"] not in own
+                    and float((c[2] & covers[i][k]).sum()) > 0.6 * float((c[2] | covers[i][k]).sum())]
+            if same:
+                cast.objs[same[0]].update(term=c[1], at=idx[k])
+                group.remove(c)
+        if not group:
+            continue
+        at, masks = idx[k], []
+        for _, t, m, _x in group:
+            sharp = [f.cpu() for f in find_objects(model, clip, images[at:at + 1, ..., :3], t, 0.4)]
+            pair = match(m[None], torch.stack([small(f, m.shape[-2:]) for f in sharp])) if sharp else {}
+            masks.append(sharp[pair[0]] if 0 in pair else
+                         F.interpolate(m[None, None].float(), size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0.5)
+        tr = track(model, images, masks, at)
+        for j, (_, t, m, _x) in enumerate(group):
+            mine, back = tr[:, j], None
+            if t not in part_of:
+                there, area = mine.any((1, 2)), mine.flatten(1).sum(1).clamp_min(1).float()
+                # followed back or on, it lands on somebody known: the same person again, or the tracker jumped over
+                for i, o in enumerate(cast.objs):
+                    if o["term"] in part_of or (o["term"] != t and t in own):
+                        continue
+                    other = cast.one(i)
+                    both = (mine & other).flatten(1).sum(1).float()
+                    same = both > 0.6 * torch.maximum(area, other.flatten(1).sum(1).float())
+                    if back is None and int(same.sum()) >= 5 and int(same.sum()) >= 0.6 * int((there & other.any((1, 2))).sum()):
+                        back = i
+                    mine = mine & ~other
+                    mine[both > 0.5 * area] = False
+            if back is not None:
+                cast.join(back, mine)
+                covers[back] = cover(back)
+            elif bool(mine.any()):
+                cast.add(t, at, masks[j], mine)
+                covers.append(cover(len(cast.objs) - 1))
+    return cast
 
 
 def settle_people(tr, mine, rest):
@@ -336,24 +480,10 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
         yield out
 
 
-def somebody_new(model, clip, images, words, tr, every=12, least=0.6):
-    """does anybody show up who is not among the tracked ones? Looks at every 12th frame. tr (B,objects,h,w) bool"""
-    n = len(images)
-    at = sorted(set(range(0, n, every)) | {n - 1})
-    for k, found in zip(at, search_clip(model, {t: _cond(clip, t, 24) for t in words}, images[at], least)):
-        for _, small, score in found.values():
-            if len(small) == 0:
-                continue
-            known = F.adaptive_max_pool2d(tr[k].any(0)[None].float(), small.shape[-2:])[0] > 0
-            for m, x in zip(small, score):
-                if float(x) >= least and float(m.sum()) > 0.0005 * m.numel() and float((m & known).sum()) < 0.3 * float(m.sum()):
-                    return True
-    return False
-
-
-def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=True):
+def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=True, tr=None):
     """(B,H,W) bool masks of the picked and of the hidden objects through the whole clip.
-    objs: [(term or None, mask on frame `at`)]. What was measured on 5 s clips:
+    objs: [(term or None, mask on frame `at`, None if it is not there yet)]; tr: their tracks (B,objects,h,w), needed as
+    soon as only some of a kind are picked. What was measured on 5 s clips:
       * the tracker keeps whole people apart even in a tight hug, where searching for "person" finds one merged blob;
       * on parts (hair) the tracker leaks onto the face within 2 s, while searching for the word on every frame stays
         clean, but does not know whose hair it is.
@@ -366,31 +496,24 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
         by_term.setdefault(t, []).append(i)
     mixed = [t for t, ids in by_term.items() if t is None or 0 < sum(i in picked for i in ids) < len(ids)]
     if whole and mixed:
-        words = [t for t in by_term if t is not None]
-        # SAM can look for new people while it tracks, but then it overwrites the ones it follows with what it finds, and
-        # in a hug that is one blob of two. So: track without it, and look for new people only where somebody shows up.
-        tr, new = track(model, images, [m for _, m in objs], at)
-        if words and somebody_new(model, clip, images, words, tr):
-            look = clip.encode_from_tokens_scheduled(clip.tokenize(", ".join("%s:24" % t for t in words)))
-            new = track(model, images, [m for _, m in objs], at, look)[1] & ~tr.any(1)
         pick, hide = [], []
         a, b = settle_people(tr, sorted(picked), [i for i in range(len(objs)) if i not in picked])
-        b = (b | new) & ~a
+        b = b & ~a
         full = lambda m: F.interpolate(m[:, None].float(), size=(h, w), mode="bilinear", align_corners=False)[:, 0] > 0.5
         for s in _batches(n):
             pick.append(full(a[s]))
             hide.append(full(b[s]))
         return steady(torch.cat(pick), images), steady(torch.cat(hide), images)
-    who = [i for t in mixed for i in by_term[t]]
-    tr = track(model, images, [objs[i][1] for i in who], at)[0] if who else None
+    later = {t: [i for i in ids if objs[i][1] is None] for t, ids in by_term.items()} if tr is not None else {}
     size = tr.shape[-1] if tr is not None else 288
     pick, hide = torch.zeros((n, h, w), dtype=torch.bool), torch.zeros((n, h, w), dtype=torch.bool)
     up = lambda m: F.interpolate(m[None, None].float(), size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0.5
     conds = {t: _cond(clip, t, 24) for t in by_term if t is not None}
     order = list(range(at, n)) + list(range(at - 1, -1, -1))        # from the pick frame outwards: `last` stays valid
     # where each picked part is on the pick frame
-    last, gone = {t: F.interpolate(torch.stack([objs[i][1] for i in by_term[t]]).any(0)[None, None].float(), size=(size, size),
-                                   mode="area")[0, 0] > 0.4 for t in fine if t in by_term and t not in mixed}, {}
+    here = {t: [objs[i][1] for i in by_term[t] if objs[i][1] is not None] for t in fine if t in by_term and t not in mixed}
+    last, gone = {t: F.interpolate(torch.stack(ms).any(0)[None, None].float(), size=(size, size), mode="area")[0, 0] > 0.4
+                  for t, ms in here.items() if ms}, {}
     for k, found in zip(order, search_clip(model, conds, images[order] if at else images, confidence, fine, size)):
         if at and k == at - 1:
             last, gone = dict(first), {}
@@ -403,6 +526,8 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
                     use = sure
                 else:                                              # a picked part goes on from where it was: a second
                     near = grow(old[None], size // 40)[0] > 0      # "tattoo" showing up elsewhere is a mistake
+                    if later.get(t):                               # (unless it is on somebody who came in later)
+                        near = near | tr[k, later[t]].any(0)
                     use = [i for i in range(len(small)) if float((small[i] & near).sum()) > 0.5 * float(small[i].sum())]
                     gone[t] = 0 if use else gone.get(t, 0) + 1
                     if gone[t] > 12 and sure:                      # really lost (hidden for a while): the best find
@@ -411,7 +536,7 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
                     (pick if ids[0] in picked else hide)[k] |= outline(use)
                     last[t] = small[use].any(0)
                 continue
-            mine = tr[k, [who.index(i) for i in ids]]
+            mine = tr[k, ids]
             pairs = match(mine, small)
             for out, side in ((pick, True), (hide, False)):
                 here = [a for a, i in enumerate(ids) if (i in picked) == side]
@@ -717,6 +842,16 @@ def _save_temp(arr, tag, mode=None):
     return {"filename": name, "subfolder": "", "type": "temp"}
 
 
+_SEEN = {}        # who is in the clip that was looked through last: Find does the work, Run takes it from here
+
+
+def _clip_key(images, *settings):
+    import hashlib
+    n = len(images)
+    x = images[::max(1, n // 24), ::8, ::8].contiguous().cpu().numpy()
+    return hashlib.sha1(x.tobytes()).hexdigest(), tuple(images.shape), settings
+
+
 def _is_surface(terms):
     return bool(terms) and all(any(w in t.lower().split() for w in SURFACE_WORDS) for t in terms)
 
@@ -745,12 +880,14 @@ class RotoPick:
                                             "tooltip": "Off: the clip passes through untouched and LTX decides, as before."}),
                 "find": ("STRING", {"default": "person", "tooltip": "What to look for, in plain English. Several with commas: "
                                                                     "person, hair, red car, tattoo, sky."}),
-                "keep": ("STRING", {"default": "", "tooltip": "The numbers to roto (1,3 or 2-4). Empty = everything found. "
-                                                              "Numbers go from left to right. Click objects in the preview "
-                                                              "to fill this in."}),
+                "keep": ("STRING", {"default": "", "tooltip": "The numbers to roto (1,3 or 2-4). Empty = everything found, also "
+                                                              "whoever comes in later. Numbers go from left to right, then "
+                                                              "in the order they come in. Click objects in the preview to "
+                                                              "fill this in."}),
                 "pick_frame": ("INT", {"default": 0, "min": 0, "max": 99999,
-                                       "tooltip": "The frame shown for picking: use one where everything you want is clearly "
-                                                  "visible. Tracking runs from it in both directions."}),
+                                       "tooltip": "The frame the numbering starts on. Whoever shows up on other frames gets the "
+                                                  "next numbers, and everybody is followed from where they are found to the "
+                                                  "start and to the end."}),
                 "kind": (KINDS, {"default": "auto", "tooltip": "auto is right nearly always. Part: something on a person. "
                                                                "Surface: sky, floor ... (cut around the people by LTX)."}),
                 "confidence": ("FLOAT", {"default": 0.4, "min": 0.05, "max": 0.95, "step": 0.05,
@@ -762,9 +899,9 @@ class RotoPick:
             "optional": {
                 "also_hide": ("STRING", {"default": "", "tooltip": "Other things LTX must not roto, by name (horse, umbrella). "
                                                                    "People you did not pick are always hidden."}),
-                # filled by clicks in the preview: [[x, y, 1 or 0], ...] in 0..1; hidden on the node
+                # filled by clicks in the preview: [[x, y, 1 or 0, frame], ...] in 0..1; hidden on the node
                 "clicks": ("STRING", {"default": ""}),
-                # set by the Find button only: show what is there on the pick frame, do not follow it through the clip
+                # set by the Find button only: show what is there, then stop
                 "only_find": ("BOOLEAN", {"default": False}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
@@ -775,7 +912,8 @@ class RotoPick:
         n, h, w = images.shape[:3]
         if not manual_pick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
-        t0 = time.time()
+        t0, sam_id = time.time(), id(getattr(sam_model, "model", sam_model))
+        sam_model = _loaded(sam_model)
         first = min(max(pick_frame, 0), n - 1)
         terms = split_terms(find)
         # ---- find and number, left to right inside each term. Nothing there on that frame (in a batch the same frame
@@ -793,37 +931,86 @@ class RotoPick:
                 break
         else:
             at, frame = first, images[first:first + 1, ..., :3]
-        for c in self._clicked(clicks):
-            m = segment_points(sam_model, frame, c[0], c[1]).cpu()
-            if bool(m.any()):
-                items.append(("clicked", m))
-        wanted = parse_numbers(keep)
-        chosen = [i for i in range(len(items)) if not wanted or i + 1 in wanted]
-        ui = self._preview(frame[0], items, chosen, at, n)
-        if only_find:
-            print("[RotoPick] %s | found %d on frame %d in %.1f s" % (find, len(items), at, time.time() - t0))
-            return {"ui": {"rotopick": [ui]}, "result": (images, None, torch.zeros((n, h, w)))}
-        if not chosen:
-            print("[RotoPick] nothing to roto: '%s' found %d, keep = '%s'" % (find, len(items), keep))
-            raise ValueError("Roto Pick found nothing to roto for '%s'%s on frame %d. Try another word, a lower "
-                             "confidence or another pick_frame." % (find, " with keep = " + keep if keep else "", at))
         # ---- everybody else is hidden, and for a part also the rest of its person
-        pick0 = torch.stack([items[i][1] for i in chosen]).any(0)
         people = [m for t, m in items if t.lower() == "person"] or \
             [m.cpu() for m in find_objects(sam_model, sam_clip, frame, "person", 0.4)]
-        if kind == "auto":
-            kind = self._guess_kind([items[i][0] for i in chosen], pick0, people)
-        objs = [(None if t == "clicked" else t, m) for t, m in items]
+        wanted, points = parse_numbers(keep), self._clicked(clicks, at)
+        kinds = {t: self._guess_kind([t], torch.stack([m for u, m in items if u == t]).any(0), people) for t in {t for t, _ in items}}
+        surface = kind == SURFACE or (kind == "auto" and _is_surface(terms))
+        parts = [] if surface or kind == WHOLE else terms if kind == PART else [t for t in terms if kinds.get(t) == PART]
+        seeds = [(t, m, at) for t, m in items]
         for t, m in [("person", m) for m in people] + [(t, m.cpu()) for t in split_terms(also_hide)
                                                        for m in find_objects(sam_model, sam_clip, frame, t, confidence)]:
-            if not any(float((o & m).sum()) > 0.7 * float((o | m).sum()) for _, o in objs):
-                objs.append((t, m))
+            if not any(float((o & m).sum()) > 0.7 * float((o | m).sum()) for _, o, _a in seeds):
+                seeds.append((t, m, at))
+        # ---- the whole clip: who else comes in? (without `keep` and clicks everything called so is picked on every
+        # frame anyway; only a part, which stays on its person, has to know about new people)
+        cast, key = None, _clip_key(images, find, also_hide, kind, confidence, at, sam_id)
+        need = bool(only_find or wanted or points or not items)
+        if parts and not need:
+            need = _SEEN.get("key") == key or more_people(sam_model, sam_clip, images, len(people))
+        if need and n > 1 and not surface:
+            if _SEEN.get("key") != key:
+                _SEEN.clear()
+                got = find_cast(sam_model, sam_clip, images, seeds, terms, ["person"] + split_terms(also_hide), confidence, parts)
+                _SEEN.update(key=key, cast=got, clicks={})
+            cast = _SEEN["cast"]
+        if cast is None:
+            order = list(range(len(seeds)))
+            objs, tracks = [(t, m, at) for t, m, _ in seeds], None
+        else:                                    # the pick frame's from left to right, then the others as they come in
+            start = [int(cast.seen(i).argmax()) for i in range(len(cast.objs))]
+            order = sorted(range(len(seeds))) + sorted(range(len(seeds), len(cast.objs)), key=lambda i: (start[i], i))
+            objs = [(cast.objs[i]["term"], cast.objs[i]["mask"], cast.objs[i]["at"]) for i in order]
+        mine = [i for i, (t, _m, _a) in enumerate(objs) if t in terms]
+        clicked = []
+        for pos, neg, f in points:
+            f = min(max(f, 0), n - 1)
+            m = segment_points(sam_model, images[f:f + 1, ..., :3], pos, neg).cpu()
+            if bool(m.any()):
+                clicked.append((None, m, f))
+        shown = [objs[i] for i in mine] + clicked
+        rest = [i for i in range(len(objs)) if i not in mine]
+        objs = shown + [objs[i] for i in rest]
+        chosen = [i for i in range(len(shown)) if not wanted or i + 1 in wanted]
+        if cast is not None:
+            extra = {}
+            for c in clicked:
+                k = (c[2], hash(c[1].numpy().tobytes()))
+                if k not in _SEEN["clicks"]:
+                    one = Cast()
+                    one.add(None, c[2], c[1], track(sam_model, images, [c[1]], c[2])[:, 0])
+                    _SEEN["clicks"][k] = one
+                extra[len(extra)] = _SEEN["clicks"][k]
+            where = [(cast, order[i]) for i in mine] + [(e, 0) for e in extra.values()] + [(cast, order[i]) for i in rest]
+        ui = self._preview(images, shown, chosen, at, where[:len(shown)] if cast is not None else None)
+        if only_find:
+            print("[RotoPick] %s | found %d%s | %.1f s" % (find, len(shown), "" if cast is None else ", %d of them come in later or "
+                  "were found on another frame" % sum(a != at for _, _, a in shown), time.time() - t0))
+            return {"ui": {"rotopick": [ui]}, "result": (images, None, torch.zeros((n, h, w)))}
+        if not chosen:
+            print("[RotoPick] nothing to roto: '%s' found %d, keep = '%s'" % (find, len(shown), keep))
+            raise ValueError("Roto Pick found nothing to roto for '%s'%s. Try another word, a lower confidence or another "
+                             "pick_frame." % (find, " with keep = " + keep if keep else ""))
+        if kind == "auto":
+            kind = SURFACE if surface else PART if any(shown[i][0] in parts for i in chosen) else WHOLE
+            if kind == WHOLE and all(shown[i][0] is None for i in chosen):          # only clicked things: a part of somebody?
+                f = shown[chosen[0]][2]
+                around = people if f == at else [m.cpu() for m in find_objects(sam_model, sam_clip, images[f:f + 1, ..., :3], "person", 0.4)]
+                kind = self._guess_kind([], torch.stack([shown[i][1] for i in chosen if shown[i][2] == f]).any(0), around)
         picked = set(chosen)
         fine = {objs[i][0] for i in picked if objs[i][0]} if kind == PART else ()
         t1 = time.time()
-        p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine, kind == WHOLE)
+        if cast is not None:
+            tracks = torch.stack([c.one(i) for c, i in where], 1)
+            unpicked = [i + 1 for i in range(len(shown)) if i not in picked and shown[i][2] != at]
+            if unpicked:
+                print("[RotoPick] not picked, but in the clip on other frames: %s" % ", ".join(map(str, unpicked)))
+        p, q = follow(sam_model, sam_clip, images, [(t, m if a == at else None) for t, m, a in objs], at, picked, confidence,
+                      fine, kind == WHOLE, tracks)
+        del tracks
         t2 = time.time()
-        loose = kind == PART and self._has_gaps([items[i][0] for i in chosen])
+        loose = kind == PART and self._has_gaps([shown[i][0] or "" for i in chosen])
         if kind == PART and not loose:
             p = close_holes(p)
         pick, hide = p, q & ~p
@@ -832,22 +1019,22 @@ class RotoPick:
         px = h / 544.0
         view = images if kind == SURFACE else build_view(images, pick, hide, round(hide_margin * px))
         print("[RotoPick] %s | found %d, roto %s | %s | find %.0f s, follow %.0f s, owners %.0f s, view %.0f s" % (
-            find, len(items), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, t3 - t2, time.time() - t3))
+            find, len(shown), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, t3 - t2, time.time() - t3))
         ui["kind"] = kind
         return {"ui": {"rotopick": [ui]},
                 "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, pick.float())}
 
     @staticmethod
-    def _clicked(text):
+    def _clicked(text, at=0):
         """one object per positive click; negative clicks belong to the positive one before them"""
         try:
             pts = json.loads(text) if (text or "").strip() else []
         except ValueError:
             return []
         out = []
-        for x, y, on in pts:
+        for x, y, on, *f in pts:
             if on:
-                out.append(([(x, y)], []))
+                out.append(([(x, y)], [], int(f[0]) if f else at))
             elif out:
                 out[-1][1].append((x, y))
         return out
@@ -868,20 +1055,28 @@ class RotoPick:
         return WHOLE
 
     @staticmethod
-    def _preview(frame, items, chosen, at, n):
-        """the pick frame and a map of object numbers; the browser colours it, so clicking needs no new run"""
-        h, w = frame.shape[:2]
-        img = (frame.clamp(0, 1).cpu().numpy() * 255 + 0.5).astype(np.uint8)
-        ids = np.zeros((h, w), np.uint8)
-        order = sorted(range(len(items)), key=lambda i: -float(items[i][1].sum()))     # small things on top
-        for i in order[:250]:
-            ids[items[i][1].numpy()] = i + 1
+    def _preview(images, items, chosen, at, where=None, most=24):
+        """frames of the clip with a map of object numbers each; the browser colours them, so clicking and scrubbing need
+        no new run. items: [(term, mask, frame)]; where: [(cast, index)] of each, None = only the pick frame is known"""
+        from PIL import Image
+        n, h, w = images.shape[:3]
         k = min(1.0, 960 / max(h, w))
         size = (max(1, round(w * k)), max(1, round(h * k)))
-        from PIL import Image
-        img = np.asarray(Image.fromarray(img).resize(size, Image.LANCZOS))
-        ids = np.asarray(Image.fromarray(ids).resize(size, Image.NEAREST))
-        return {"frame": _save_temp(img, "frame"), "ids": _save_temp(ids, "ids"), "names": [t for t, _ in items],
+        frames = [at] if where is None else sorted({at} | {a for _, _, a in items} | set(range(0, n, max(1, -(-n // most)))) | {n - 1})
+        views = []
+        for f in frames:
+            img = (images[f, ..., :3].clamp(0, 1).cpu().numpy() * 255 + 0.5).astype(np.uint8)
+            ms = []
+            for i, (_, m, a) in enumerate(items):
+                m = m.numpy() if a == f else np.zeros((1, 1), bool) if where is None else where[i][0].one(where[i][1], slice(f, f + 1))[0].numpy()
+                ms.append(np.asarray(Image.fromarray(m).resize(size, Image.NEAREST)))
+            ids = np.zeros((size[1], size[0]), np.uint8)
+            for i in sorted(range(len(ms)), key=lambda i: -ms[i].sum())[:250]:      # small things on top
+                ids[ms[i]] = i + 1
+            views.append({"at": f, "frame": _save_temp(np.asarray(Image.fromarray(img).resize(size, Image.LANCZOS)), "frame"),
+                          "ids": _save_temp(ids, "ids")})
+        first = [int(where[i][0].seen(where[i][1]).argmax()) if where is not None else a for i, (_, _, a) in enumerate(items)]
+        return {"views": views, "names": [t or "clicked" for t, _, _ in items], "first": first,
                 "chosen": [i + 1 for i in chosen], "at": at, "total": n}
 
 

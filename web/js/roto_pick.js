@@ -58,20 +58,20 @@ function setupNode(node) {
 
     const root = el("div", "rtp"), bar = el("div", "rtp-bar"), view = el("div", "rtp-view"), chips = el("div", "rtp-chips");
     const find = el("button", "rtp-find", "🔍 Find");
-    find.title = "Run only this node: SAM looks for the words in `find` on the pick frame";
+    find.title = "Look through the whole clip for the words in `find` (only this node runs). Everybody gets a number, also who comes in later";
     const all = el("button", null, "All"), noClicks = el("button", null, "Clear clicks");
     all.title = "Roto everything that was found";
     noClicks.title = "Forget the points you clicked";
     const slider = el("input");
     slider.type = "range";
     slider.min = 0;
-    slider.title = "Pick frame (press Find afterwards)";
+    slider.title = "Move through the clip; click a person on any frame";
     const info = el("span", "rtp-info", "");
     const canvas = el("canvas"), msg = el("div", "rtp-msg", "Type what to roto in `find`, then press Find.");
     bar.append(find, all, noClicks, slider, info);
     view.append(canvas, msg);
     root.append(bar, view, chips);
-    const st = { data: null, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, added: 0 };
+    const st = { data: null, views: [], v: 0, img: null, ids: null, w: 0, h: 0, centers: [], sizes: [], stale: false, added: 0 };
 
     const clicks = () => { try { return JSON.parse(cw?.value || "[]"); } catch { return []; } };
     const chosen = () => {
@@ -111,7 +111,8 @@ function setupNode(node) {
             g.fillStyle = "#fff";
             g.fillText(String(id), c[0], c[1] + 1);
         });
-        for (const [x, y, yes] of clicks()) {
+        for (const [x, y, yes, at] of clicks()) {
+            if (at !== undefined && at !== st.at) continue;
             g.strokeStyle = yes ? "#5f5" : "#f55";
             g.lineWidth = 3;
             g.beginPath();
@@ -120,14 +121,18 @@ function setupNode(node) {
         }
         chips.textContent = "";
         st.data.names.forEach((t, i) => {
-            const c = el("span", "rtp-chip" + (on.has(i + 1) ? " on" : ""), `${i + 1} ${t}`);
+            const from = st.data.first?.[i] ?? 0;
+            const c = el("span", "rtp-chip" + (on.has(i + 1) ? " on" : ""), `${i + 1} ${t}${from > st.data.at ? " · from " + (from + 1) : ""}`);
+            c.title = "Click: pick / leave out, and show the frame where it is seen best";
             c.style.borderColor = on.has(i + 1) ? `rgb(${COLORS[i % COLORS.length].join(",")})` : "";
-            c.addEventListener("click", () => toggle(i + 1));
+            c.addEventListener("click", () => { best(i + 1); toggle(i + 1); });
             chips.append(c);
         });
         const n = st.data.names.length;
+        const missed = st.data.names.map((_, i) => i + 1).filter((i) => !on.has(i) && (st.data.first?.[i - 1] ?? 0) > st.data.at);
         info.textContent = st.stale ? "Changed: press Find to update." :
-            n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""} · frame ${st.data.at + 1} / ${st.data.total}` :
+            n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""} · frame ${st.at + 1} / ${st.data.total}` +
+                (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") :
                 "Nothing found: try another word or a lower confidence.";
     }
 
@@ -142,6 +147,17 @@ function setupNode(node) {
         draw();
     }
 
+    // the slider: the nearest of the frames that came with Find
+    function look(frame) {
+        const k = st.views.reduce((b, v, i) => Math.abs(v.at - frame) < Math.abs(st.views[b].at - frame) ? i : b, 0);
+        Object.assign(st, { v: k }, st.views[k]);
+    }
+    function best(id) {
+        if (st.centers[id - 1]) return;
+        const v = st.views.reduce((b, x) => (x.sizes[id] || 0) > (b?.sizes[id] || 0) ? x : b, null);
+        if (v) { look(v.at); slider.value = v.at; st.moved = true; }
+    }
+
     const url = (f) => api.apiURL(`/view?filename=${encodeURIComponent(f.filename)}&type=temp&subfolder=`);
     const loadImg = (f) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url(f); });
     async function show(d) {
@@ -149,22 +165,28 @@ function setupNode(node) {
         find.disabled = false;
         if (d.off) { msg.textContent = "Switched OFF: LTX decides what to roto, as before."; msg.style.display = ""; return; }
         try {
-            const [img, map] = await Promise.all([loadImg(d.frame), loadImg(d.ids)]);
-            const c = el("canvas");
-            c.width = map.naturalWidth;
-            c.height = map.naturalHeight;
-            const g = c.getContext("2d", { willReadFrequently: true });
-            g.drawImage(map, 0, 0);
-            const px = g.getImageData(0, 0, c.width, c.height).data, ids = new Uint8Array(c.width * c.height);
-            const sx = [], sy = [], ct = [];
-            for (let i = 0; i < ids.length; i++) {
-                const v = ids[i] = px[i * 4];
-                if (v) { sx[v] = (sx[v] || 0) + i % c.width; sy[v] = (sy[v] || 0) + Math.floor(i / c.width); ct[v] = (ct[v] || 0) + 1; }
-            }
-            Object.assign(st, { data: d, img, ids, w: c.width, h: c.height, stale: false,
-                centers: d.names.map((_, i) => ct[i + 1] ? [sx[i + 1] / ct[i + 1], sy[i + 1] / ct[i + 1]] : null) });
+            const views = await Promise.all((d.views ?? [d]).map(async (v) => {
+                const [img, map] = await Promise.all([loadImg(v.frame), loadImg(v.ids)]);
+                const c = el("canvas");
+                c.width = map.naturalWidth;
+                c.height = map.naturalHeight;
+                const g = c.getContext("2d", { willReadFrequently: true });
+                g.drawImage(map, 0, 0);
+                const px = g.getImageData(0, 0, c.width, c.height).data, ids = new Uint8Array(c.width * c.height);
+                const sx = [], sy = [], ct = [];
+                for (let i = 0; i < ids.length; i++) {
+                    const k = ids[i] = px[i * 4];
+                    if (k) { sx[k] = (sx[k] || 0) + i % c.width; sy[k] = (sy[k] || 0) + Math.floor(i / c.width); ct[k] = (ct[k] || 0) + 1; }
+                }
+                return { at: v.at, img, ids, w: c.width, h: c.height, sizes: ct,
+                    centers: d.names.map((_, i) => ct[i + 1] ? [sx[i + 1] / ct[i + 1], sy[i + 1] / ct[i + 1]] : null) };
+            }));
+            Object.assign(st, { data: d, views, stale: false });
             slider.max = Math.max(d.total - 1, 0);
-            slider.value = d.at;
+            const was = views.length > 1 && st.moved ? Number(slider.value) : d.at;      // stay where the user was looking
+            st.moved = false;
+            look(was);
+            slider.value = st.at;
             msg.style.display = "none";
             draw();
         } catch (e) {
@@ -182,7 +204,7 @@ function setupNode(node) {
         const id = st.ids[Math.floor(y) * st.w + Math.floor(x)];
         if (id && !e.shiftKey && !e.altKey) return toggle(id);
         const pts = clicks();
-        pts.push([+(x / st.w).toFixed(4), +(y / st.h).toFixed(4), e.altKey ? 0 : 1]);
+        pts.push([+(x / st.w).toFixed(4), +(y / st.h).toFixed(4), e.altKey ? 0 : 1, st.at]);
         if (!e.altKey) st.added++;
         set("clicks", JSON.stringify(pts));
         st.stale = true;
@@ -207,7 +229,7 @@ function setupNode(node) {
     find.addEventListener("click", async () => {
         view.classList.add("busy");
         find.disabled = true;
-        info.textContent = "Looking…";
+        info.textContent = "Looking through the clip…";
         // A job of its own with only this node and what feeds it. Not app.queuePrompt(): other node packs wrap that and
         // lose the "only this node" part (the whole workflow ran), and it moves the batch on to the next shot.
         try {
@@ -242,7 +264,10 @@ function setupNode(node) {
         if (k.some(gone)) set("keep", k.filter((i) => !gone(i)).join(","));      // their numbers go too
         set("clicks", ""); st.added = 0; st.stale = !!st.data; draw();
     });
-    slider.addEventListener("change", () => { set("pick_frame", Number(slider.value)); st.stale = true; draw(); });
+    slider.addEventListener("input", () => { if (st.views.length > 1) { look(Number(slider.value)); st.moved = true; draw(); } });
+    slider.addEventListener("change", () => {       // only one frame is known (a surface, or the result of a Run)
+        if (st.views.length < 2) { set("pick_frame", Number(slider.value)); st.stale = true; draw(); }
+    });
     for (const n of ["find", "keep", "pick_frame", "confidence", "also_hide"]) {
         const w = W(n);
         if (!w) continue;

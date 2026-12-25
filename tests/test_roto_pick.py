@@ -28,7 +28,7 @@ def test_words_and_numbers(rp):
     assert rp.parse_numbers("") == set() and rp.parse_numbers("x") == set()
     assert rp._is_surface(["sky"]) and rp._is_surface(["wet floor", "sky"])
     assert not rp._is_surface(["person"]) and not rp._is_surface(["sky", "person"]) and not rp._is_surface([])
-    assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)]), ([(0.5, 0.5)], [])]
+    assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)], 0), ([(0.5, 0.5)], [], 0)]
     assert rp.RotoPick._clicked("not json") == [] and rp.RotoPick._clicked("") == []
 
 
@@ -298,13 +298,66 @@ def test_wall_between_curls_is_cut_only_when_the_pick_is_hair(rp):
     assert hair[0, 92, 62] > 0.95 and hair[0, 120, 80] == 1
 
 
-def test_find_button_looks_at_one_frame_and_follows_nothing(rp, monkeypatch):
-    seen = []
-    m = torch.zeros(1, 64, 64, dtype=torch.bool)
-    m[:, 10:40, 10:40] = True
-    monkeypatch.setattr(rp, "find_objects", lambda model, clip, frame, t, c, **k: seen.append(frame.shape[0]) or m)
-    monkeypatch.setattr(rp, "follow", lambda *a, **k: pytest.fail("Find must not follow the clip"))
-    monkeypatch.setattr(rp.RotoPick, "_preview", staticmethod(lambda frame, items, chosen, at, n: {"names": [t for t, _ in items]}))
-    img = torch.rand(9, 64, 64, 3)
-    out = rp.RotoPick().pick(img, None, None, True, "hat", "", 0, "auto", 0.4, 8, only_find=True)
-    assert out["ui"]["rotopick"][0]["names"] == ["hat"] and seen == [1] and out["result"][0] is img
+def fake_world(rp, monkeypatch, n=24):
+    """a clip with A on every frame and B from frame 10 on. "Tracking" gives back whoever the mask lies on."""
+    a, b = torch.zeros(n, 96, 96, dtype=torch.bool), torch.zeros(n, 96, 96, dtype=torch.bool)
+    a[:, 20:80, 10:35] = True
+    b[10:, 20:80, 60:85] = True
+    calls = []
+
+    def track(model, images, masks, at):
+        calls.append(at)
+        return torch.stack([a if float((m & a[at]).sum()) > float((m & b[at]).sum()) else b for m in masks], 1).clone()
+
+    def look(images):            # which frames of the clip are these? frame k is painted k / 100
+        return [round(float(f[0, 0, 0]) * 100) for f in images]
+
+    def search(model, conds, images, confidence, fine=(), size=288):
+        for k in look(images):
+            ms = torch.stack([m[k] for m in (a, b) if bool(m[k].any())])
+            yield {t: (lambda ids, ms=ms: ms[ids].any(0), ms, torch.full((len(ms),), 0.9)) for t in conds}
+    monkeypatch.setattr(rp, "track", track)
+    monkeypatch.setattr(rp, "search_clip", search)
+    monkeypatch.setattr(rp, "_cond", lambda *x: None)
+    monkeypatch.setattr(rp, "find_objects", lambda model, clip, f, t, c, **k: [m[look(f)[0]] for m in (a, b) if bool(m[look(f)[0]].any())])
+    monkeypatch.setattr(rp.RotoPick, "_preview", staticmethod(lambda images, items, chosen, at, where=None, most=24: {
+        "names": [t for t, _, _ in items], "ats": [x for _, _, x in items]}))
+    rp._SEEN.clear()
+    return (torch.arange(n).float() / 100)[:, None, None, None].expand(n, 96, 96, 3).clone(), a, b, calls
+
+
+def test_who_comes_in_later_gets_a_number_and_is_followed_both_ways(rp, monkeypatch):
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    node = rp.RotoPick()
+    ui = node.pick(img, None, None, True, "person", "", 0, "auto", 0.4, 8, only_find=True)["ui"]["rotopick"][0]
+    assert ui["names"] == ["person", "person"] and ui["ats"][0] == 0 and ui["ats"][1] >= 10
+    done = len(calls)
+    out = node.pick(img, None, None, True, "person", "2", 0, "auto", 0.4, 8)["result"]
+    assert len(calls) == done                                         # Run uses what Find has seen
+    pick, hide = out[1]["pick"], out[1]["hide"]
+    assert not bool(pick[:9].any()) and float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum())
+    assert not bool((pick & a).any()) and bool(hide[0].any())
+    out = node.pick(img, None, None, True, "person", "1", 0, "auto", 0.4, 8)["result"][1]          # only the first one
+    assert not bool((out["pick"] & b).any()) and float((out["hide"][12:] & b[12:]).sum()) > 0.9 * float(b[12:].sum())
+
+
+def test_with_everybody_picked_nobody_who_comes_later_is_left_out(rp, monkeypatch):
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    pick = rp.RotoPick().pick(img, None, None, True, "person", "", 0, "auto", 0.4, 8)["result"][1]["pick"]
+    assert float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum()) and float((pick & a).sum()) > 0.95 * float(a.sum())
+
+
+def test_a_click_belongs_to_its_frame(rp):
+    c = rp.RotoPick._clicked
+    assert c("[[0.1,0.2,1],[0.3,0.4,0],[0.5,0.6,1,40]]", 7) == [([(0.1, 0.2)], [(0.3, 0.4)], 7), ([(0.5, 0.6)], [], 40)]
+    assert c("") == [] and c("nonsense") == []
+
+
+def test_the_same_person_coming_back_keeps_the_number(rp):
+    c = rp.Cast()
+    first, again = torch.zeros(6, 16, 20, dtype=torch.bool), torch.zeros(6, 16, 20, dtype=torch.bool)
+    first[:2, 3:9, 3:9] = True
+    again[4:, 5:11, 5:11] = True
+    c.add("person", 0, None, first)
+    c.join(0, again)
+    assert torch.equal(c.one(0), first | again) and c.seen(0).tolist() == [True, True, False, False, True, True]
