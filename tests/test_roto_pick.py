@@ -95,16 +95,19 @@ def test_specks_go_small_real_parts_stay(rp):
     assert not out[340:360, 440:460].any() and out[disc(400, 600, 500, 100, 12)].all() and out[disc(400, 600, 200, 200, 100)].all()
 
 
-def test_owners_work_the_same_at_full_size(rp):
-    h, w = 720, 1200
-    me, hand = disc(h, w, 360, 360, 270), disc(h, w, 420, 360, 60)
-    other = disc(h, w, 960, 360, 180)
-    other[330:390, 470:840] = True
-    p, q = rp.RotoPick._owners(torch.from_numpy(me[None]), torch.from_numpy((other | hand)[None]))
-    p, q = p[0].numpy(), q[0].numpy()
-    assert not (p & q).any() and q[hand].mean() > 0.97 and p[me & ~hand & ~other].mean() > 0.99 and q[other & ~me].all()
-    alone = torch.from_numpy(me[None])
-    assert torch.equal(rp.RotoPick._owners(alone, torch.zeros_like(alone))[0], alone)
+def test_people_are_settled_one_by_one(rp):
+    h = w = 1008
+    me, hand = disc(h, w, 360, 500, 240), disc(h, w, 420, 500, 60)
+    friend = disc(h, w, 850, 500, 140)
+    friend[470:530, 470:760] = True
+    beside = disc(h, w, 60, 500, 70)                                   # a small person standing right next to me
+    tr = torch.from_numpy(np.stack([me, friend | hand, beside])[None])
+    p, q = (x[0].numpy() for x in rp.settle_people(tr, [0], [1, 2]))
+    assert not (p & q).any() and q[hand].mean() > 0.96                 # her hand on my shoulder is hers
+    assert not p[beside & ~me].any() and q[beside & ~me].all()         # and nobody else is taken for a piece of me
+    assert p[me & ~hand & ~friend].mean() > 0.99
+    alone = rp.settle_people(tr[:, :1], [0], [])
+    assert torch.equal(alone[0], tr[:, 0]) and not alone[1].any()
 
 
 def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):

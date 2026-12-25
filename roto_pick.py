@@ -208,6 +208,26 @@ def track(model, images, masks, at, newcomers=None):
     return out, new
 
 
+def settle_people(tr, mine, rest):
+    """shared and stray pieces (settle_overlaps, give_back_strays), one other person at a time: all the others taken
+    together would look like one body with a lot of stray pieces. tr (B,objects,h,w) bool; returns pick, hide (B,h,w)."""
+    pick, hide = tr[:, mine].any(1), tr[:, rest].any(1) if rest else torch.zeros_like(tr[:, 0])
+    k = max(1, round(tr.shape[-1] / 336))
+    small = torch.stack([F.avg_pool2d(f.float()[None], k)[0] >= 0.5 for f in tr])
+    p0 = small[:, mine].any(1).numpy()
+    near = (grow(torch.from_numpy(p0), 16) > 0).numpy()
+    p1 = p0.copy()
+    for i in rest:
+        r = small[:, i].numpy()
+        idx = np.nonzero((near & r).any((1, 2)))[0]
+        if len(idx):
+            a, b = settle_overlaps(p1[idx].copy(), r[idx].copy())
+            p1[idx] = give_back_strays(a, b)[0]
+    big = lambda m: F.interpolate(torch.from_numpy(m)[:, None].float(), size=tr.shape[-2:], mode="nearest")[:, 0] > 0
+    pick = (pick & ~big(p0 & ~p1)) | big(p1 & ~p0)
+    return pick, hide & ~pick
+
+
 def match(tracks, finds, least=0.5):
     """pair tracked objects with what SAM finds on the same frame, best overlap first. Both (n,h,w) bool."""
     if not len(tracks) or not len(finds):
@@ -296,11 +316,12 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
         look = clip.encode_from_tokens_scheduled(clip.tokenize(", ".join("%s:24" % t for t in words))) if words else None
         tr, new = track(model, images, [m for _, m in objs], at, look)
         pick, hide = [], []
-        mine, rest = sorted(picked), [i for i in range(len(objs)) if i not in picked]
+        a, b = settle_people(tr, sorted(picked), [i for i in range(len(objs)) if i not in picked])
+        b = (b | new) & ~a
+        full = lambda m: F.interpolate(m[:, None].float(), size=(h, w), mode="bilinear", align_corners=False)[:, 0] > 0.5
         for s in _batches(n):
-            full = lambda m: F.interpolate(m[:, None].float(), size=(h, w), mode="bilinear", align_corners=False)[:, 0] > 0.5
-            pick.append(full(tr[s][:, mine].any(1)))
-            hide.append(full((tr[s][:, rest].any(1) if rest else torch.zeros_like(new[s])) | new[s]))
+            pick.append(full(a[s]))
+            hide.append(full(b[s]))
         return steady(torch.cat(pick)), steady(torch.cat(hide))
     who = [i for t in mixed for i in by_term[t]]
     tr = track(model, images, [objs[i][1] for i in who], at)[0] if who else None
@@ -638,7 +659,7 @@ class RotoPick:
         t1 = time.time()
         p, q = follow(sam_model, sam_clip, images, objs, at, picked, confidence, fine, kind == WHOLE)
         t2 = time.time()
-        pick, hide = self._owners(p, q) if kind == WHOLE else (p, q & ~p)
+        pick, hide = p, q & ~p
         pick = drop_specks(pick)
         t3 = time.time()
         px = h / 544.0
@@ -663,33 +684,6 @@ class RotoPick:
             elif out:
                 out[-1][1].append((x, y))
         return out
-
-    @staticmethod
-    def _owners(p, q):
-        """who owns shared and stray pieces (settle_overlaps, give_back_strays), decided on small masks"""
-        busy = q.flatten(1).any(1) & p.flatten(1).any(1)
-        if not bool(busy.any()):
-            return p, q & ~p
-        h, w = p.shape[1:]
-        k = max(1, round(h / 360))
-        small = lambda m: (F.avg_pool2d(m[:, None].float(), k, ceil_mode=True)[:, 0] >= 0.5).numpy()
-        idx = busy.nonzero()[:, 0]
-        a, b = small(p[idx]), small(q[idx])
-        a2, b2 = settle_overlaps(a.copy(), b.copy())
-        a2, b2 = give_back_strays(a2, b2)
-        big = lambda m: torch.from_numpy(m).repeat_interleave(k, 1).repeat_interleave(k, 2)[:, :h, :w]
-        to_q, to_p = big(a & ~a2 & b2), big(~a & a2)      # what changed hands
-        p, q = p.clone(), q.clone()
-        pi, qi = p[idx], q[idx]
-        both = pi & qi
-        move = to_q & (both | pi)
-        qi |= move
-        pi &= ~move
-        move = to_p & qi
-        pi |= move
-        qi &= ~move
-        p[idx], q[idx] = pi, qi & ~pi
-        return p, q & ~p
 
     @staticmethod
     def _guess_kind(terms, pick, people):
