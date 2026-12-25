@@ -419,3 +419,18 @@ def test_inverse_selection_runs_only_the_kept_videos(batch, monkeypatch, tmp_pat
     # the other way round: the comma path is the one left out
     res, B = run(batch, monkeypatch, str(root), output_folder=str(out), excluded=str(root / "take, two.mp4"))
     assert res[1] == "shot001"
+
+
+def test_find_button_shows_the_next_shot_without_counting_as_a_try(batch, monkeypatch, eps, tmp_path):
+    monkeypatch.setattr(batch, "_make_video", lambda p: p)
+    out = tmp_path / "out"
+    args = dict(batch_folder=str(eps / "x" / "ep93"), index=0, skip_if_zip_exists=True, output_folder=str(out),
+                extensions=batch.DEFAULT_EXTS, recursive=True)
+    find = {"1": {"class_type": "RotoPick", "inputs": {"only_find": True}}}
+    seen = {batch.LoadVideoBatchFolders().load(**args, prompt=find)["result"][1] for _ in range(5)}
+    load = {"1": {"class_type": "RotoPickFrames", "inputs": {"images": ["2", 0]}}}
+    seen |= {batch.LoadVideoBatchFolders().load(**args, prompt=load)["result"][1] for _ in range(5)}
+    assert seen == {"shot1"} and not out.exists()            # five looks: same shot, nothing written or claimed
+    run = {"1": {"class_type": "RotoPick", "inputs": {"only_find": False}}}
+    names = [batch.LoadVideoBatchFolders().load(**args, prompt=run)["result"][1] for _ in range(3)]
+    assert names[:2] == ["shot1", "shot1"] and names[2] != "shot1"       # real runs still count

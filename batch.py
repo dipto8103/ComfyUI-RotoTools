@@ -307,7 +307,7 @@ class LoadVideoBatchFolders:
                 # filled by the preview's x / undo buttons and saved with the workflow; hidden on the node
                 "excluded": ("STRING", {"default": "", "tooltip": "Videos left out of the batch, one path per line."}),
             },
-            "hidden": {"unique_id": "UNIQUE_ID"},
+            "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"},
         }
 
     RETURN_TYPES = ("VIDEO", "STRING", "STRING", "INT", "INT", "STRING", "STRING")
@@ -326,7 +326,7 @@ class LoadVideoBatchFolders:
         return float("nan")   # which video comes next depends on the zips on disk, so always run
 
     def load(self, batch_folder, index, skip_if_zip_exists, output_folder, extensions, recursive, excluded="",
-             unique_id=None):
+             unique_id=None, prompt=None):
         groups, items, _ = scan_batch(batch_folder, extensions, recursive, output_folder=output_folder)
         _remember(items)
         total = len(items)
@@ -336,6 +336,7 @@ class LoadVideoBatchFolders:
             raise ValueError("No videos (%s) found under %s" % (extensions, ", ".join(split_folders(batch_folder))))
         blocker = _blocker()
         out_of = excluded_keys(excluded)
+        look = only_looking(prompt)
 
         # the status goes to the node's preview bar (ui message), not ComfyUI's large progress-text box
         def skip(msg, k=index):
@@ -346,7 +347,7 @@ class LoadVideoBatchFolders:
             return {"ui": {"rototools_index": [k], "rototools_status": [msg]}, "result": (b,) * 7}
 
         if skip_if_zip_exists:
-            k, counts = next_without_zip(groups, items, output_folder, out_of)
+            k, counts = next_without_zip(groups, items, output_folder, out_of, count=not look)
             if k is None:
                 return skip("nothing left to do: all %d videos are done or left out (%s)" % (total, counts["text"]),
                             total)
@@ -361,13 +362,15 @@ class LoadVideoBatchFolders:
         group = groups[it["group"]]
         label = group["label"]
         zfolder = zip_folder_for(output_folder, label)
-        if group["kind"] == "folder":
+        if look:
+            pass
+        elif group["kind"] == "folder":
             claim_folder(zfolder, group["root"])          # this name now belongs to this input folder
         else:
             claim_single(zfolder, it["name"], it["path"])  # and this zip name to this video
         where = label or "single video"
         msg = "%d / %d   %s \\ %s" % (index + 1, total, where, it["rel"])
-        log("run: %s   (%s)" % (msg, "next without a zip: " + counts["text"] if counts else "index mode"))
+        log("%s: %s   (%s)" % ("find" if look else "run", msg, "next without a zip: " + counts["text"] if counts else "index mode"))
         shot_label = "%s / %s" % (label or "single", it["name"])   # unique: labels and names are made unique
         return {"ui": {"rototools_index": [index], "rototools_status": [msg]},
                 "result": (_make_video(it["path"]), it["name"], it["path"], index, total, zfolder, shot_label)}
@@ -394,8 +397,15 @@ def reset_attempts():
     _SKIP_LOGGED.clear()
 
 
-def next_without_zip(groups, items, output_folder, out_of=()):
-    """(index of the next video to process or None, counts). Records that the chosen video was started."""
+def only_looking(prompt):
+    """True for the jobs of Roto Pick's Load video and Find buttons: they show the next shot, they do not roto it"""
+    return any(n.get("class_type") == "RotoPickFrames" or
+               n.get("class_type") == "RotoPick" and (n.get("inputs") or {}).get("only_find") is True
+               for n in (prompt or {}).values() if isinstance(n, dict))
+
+
+def next_without_zip(groups, items, output_folder, out_of=(), count=True):
+    """(index of the next video to process or None, counts). Records that the chosen video was started (count)."""
     done = excl = broken = left = 0
     pick = None
     folders = {}
@@ -422,7 +432,7 @@ def next_without_zip(groups, items, output_folder, out_of=()):
         if pick is None:
             pick = k
     text = "%d left, %d done, %d excluded%s" % (left, done, excl, ", %d failed twice" % broken if broken else "")
-    if pick is not None:
+    if pick is not None and count:
         key = os.path.normcase(items[pick]["path"])
         if _STARTS.get(key):
             log("retrying %s: the previous run of it left no zip (failed or cancelled)" % items[pick]["path"])

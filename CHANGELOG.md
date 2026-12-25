@@ -3,6 +3,13 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
+## [0.5.0] - 2026-12-25
+### Added
+- **Roto Pick (SAM 3.1)** (`image/roto`): choose who or what gets rotoed, instead of whatever LTX alpha-gen takes for the main subject. **🎞 Load video** shows every frame; move frame by frame, click a person on any frame and press Run: they are followed from there back to the start and on to the end, and everything else is painted away before LTX sees the clip. **🔍 Find** looks through the whole clip and gives everybody a number and a colour, also people who come in later. Finds things by name too (`hair`, `tattoo`, `red car`, `sky`). A switch turns it off: automatic roto as before. Warns when a clip has a cut.
+- **Roto Finish (RGBA)** (`image/roto`): turns LTX's matte into the final RGBA frames with only the pick in it, without the old background's colour in hair and soft edges (no halo).
+### Changed
+- **Load Video Batch (Folders)**: Roto Pick's Load video and Find show the next shot without counting as a try of it, and without claiming an output folder.
+
 ## [0.4.3] - 2026-11-25
 ### Fixed
 - **Roto Review (A/B)**: ComfyUI could crash ("Windows fatal exception: access violation" in `WebPImagePlugin.py`) during long batches, because the transparent preview frames were always WebP, even with jpeg selected. WebP is gone: a roto frame is now a colour frame in the selected format plus a small PNG matte. The player looks the same and all views work as before.
