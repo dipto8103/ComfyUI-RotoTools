@@ -248,6 +248,13 @@ def swap_specks(pick, hide, share=0.0004):
             move = np.isin(lab, near[(near > 0) & (size[near] < least)])
             a[move] = False
             b[move] = True
+        lab, c = nd.label(~(p | q))                                    # tiny holes that belong to nobody: the side around
+        size = np.bincount(lab.ravel())
+        tiny = np.isin(lab, np.nonzero(size < least)[0]) & (lab > 0)
+        if tiny.any():
+            more = nd.uniform_filter(p.astype(np.float32), 9) >= nd.uniform_filter(q.astype(np.float32), 9)
+            p[tiny & more] = True
+            q[tiny & ~more] = True
     return pick, hide
 
 
@@ -320,6 +327,21 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
         yield out
 
 
+def somebody_new(model, clip, images, words, tr, every=12, least=0.6):
+    """does anybody show up who is not among the tracked ones? Looks at every 12th frame. tr (B,objects,h,w) bool"""
+    n = len(images)
+    at = sorted(set(range(0, n, every)) | {n - 1})
+    for k, found in zip(at, search_clip(model, {t: _cond(clip, t, 24) for t in words}, images[at], least)):
+        for _, small, score in found.values():
+            if len(small) == 0:
+                continue
+            known = F.adaptive_max_pool2d(tr[k].any(0)[None].float(), small.shape[-2:])[0] > 0
+            for m, x in zip(small, score):
+                if float(x) >= least and float(m.sum()) > 0.0005 * m.numel() and float((m & known).sum()) < 0.3 * float(m.sum()):
+                    return True
+    return False
+
+
 def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=True):
     """(B,H,W) bool masks of the picked and of the hidden objects through the whole clip.
     objs: [(term or None, mask on frame `at`)]. What was measured on 5 s clips:
@@ -336,8 +358,12 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
     mixed = [t for t, ids in by_term.items() if t is None or 0 < sum(i in picked for i in ids) < len(ids)]
     if whole and mixed:
         words = [t for t in by_term if t is not None]
-        look = clip.encode_from_tokens_scheduled(clip.tokenize(", ".join("%s:24" % t for t in words))) if words else None
-        tr, new = track(model, images, [m for _, m in objs], at, look)
+        # SAM can look for new people while it tracks, but then it overwrites the ones it follows with what it finds, and
+        # in a hug that is one blob of two. So: track without it, and look for new people only where somebody shows up.
+        tr, new = track(model, images, [m for _, m in objs], at)
+        if words and somebody_new(model, clip, images, words, tr):
+            look = clip.encode_from_tokens_scheduled(clip.tokenize(", ".join("%s:24" % t for t in words)))
+            new = track(model, images, [m for _, m in objs], at, look)[1] & ~tr.any(1)
         pick, hide = [], []
         a, b = settle_people(tr, sorted(picked), [i for i in range(len(objs)) if i not in picked])
         b = (b | new) & ~a
@@ -415,32 +441,38 @@ def drop_specks(m, share=0.004):
     return out
 
 
-def steady(m, images=None, still=0.05):
-    """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours. But only
-    where the picture itself did not change: a hand that moves fast across the hair is there for one frame, too."""
+def steady(m, images=None, other=0.10):
+    """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours. Unless
+    something else is really there on that frame: a hand that moves fast across the hair. That shows in the blurred
+    picture (skin instead of hair), which a moving camera or moving texture hardly changes."""
     if len(m) < 3:
         return m
-    out = m.clone()
-    for t in range(1, len(m) - 1):
-        odd = (m[t - 1] == m[t + 1]) & (m[t] != m[t - 1])
+    dev, out = _device(), m.clone()
+    size = lambda t: F.interpolate(t, scale_factor=min(1.0, 270 / min(m.shape[1:])), mode="area")
+    for s in _batches(len(m) - 2):
+        a, b, c = (m[s.start + k:s.stop + k].to(dev) for k in (0, 1, 2))
+        odd = (a == c) & (a != b)
         if images is not None and bool(odd.any()):
-            x = images[t - 1:t + 2, ..., :3].float()
-            moved = torch.stack([(x[1] - x[0]).abs().amax(-1), (x[1] - x[2]).abs().amax(-1)]).amax(0)
-            odd &= F.avg_pool2d(moved[None, None], 5, 1, 2, count_include_pad=False)[0, 0] < still
-        out[t] ^= odd
+            x = size(images[s.start:s.stop + 2, ..., :3].to(dev).float().movedim(-1, 1))
+            x = blur(x, 3.0)
+            changed = torch.minimum((x[1:-1] - x[:-2]).abs().amax(1), (x[1:-1] - x[2:]).abs().amax(1))[:, None]
+            odd &= F.interpolate(changed, size=m.shape[1:], mode="bilinear", align_corners=False)[:, 0] < other
+        out[s.start + 1:s.stop + 1] = (b ^ odd).to(m.device)
     return out
 
 
 def settle_overlaps(pick, rival):
     """What SAM gives to both (a hand on somebody's shoulder): the outline of a body includes what lies on it, the
     outline of a hand does not include the body under it. So a shared piece belongs to the one it is LESS surrounded
-    by. (B,H,W) numpy bool; changes both in place, they no longer overlap afterwards."""
+    by. A hand SAM is unsure about is no solid piece but a cloud of dots, some shared and some not: there the dots that
+    are not shared tell whose it is. (B,H,W) numpy bool; changes both in place, they no longer overlap afterwards."""
     from scipy import ndimage as nd
     for t in range(len(pick)):
         both = pick[t] & rival[t]
         if not both.any():
             continue
-        lab, _ = nd.label(both)
+        cloud = nd.binary_closing(np.pad(both, 4), np.ones((3, 3)), iterations=3)[4:-4, 4:-4] & (pick[t] | rival[t]) | both
+        lab, _ = nd.label(cloud)
         size = np.bincount(lab.ravel())
         for c, box in enumerate(nd.find_objects(lab), 1):
             y0, y1 = max(box[0].start - 8, 0), box[0].stop + 8
@@ -451,7 +483,11 @@ def settle_overlaps(pick, rival):
                 ring = nd.binary_dilation(m, iterations=6) & ~m
                 p, r = pick[t, y0:y1, x0:x1], rival[t, y0:y1, x0:x1]
                 theirs = (p & ~r)[ring].mean() > (r & ~p)[ring].mean() + 0.1
+                dots_p, dots_r = int((p & ~r)[m].sum()), int((r & ~p)[m].sum())
+                if dots_p + dots_r > 0.06 * size[c]:
+                    theirs = dots_r > dots_p
             (pick if theirs else rival)[t, y0:y1, x0:x1][m] = False
+            (rival if theirs else pick)[t, y0:y1, x0:x1][m] = True
     return pick, rival
 
 
@@ -459,7 +495,8 @@ def give_back_strays(pick, rival, share=0.6):
     """SAM sometimes gives a hand of the pick to somebody else. A piece of a rival that is cut off from that rival's
     body, far away from it, and whose labelled neighbourhood is mostly the pick goes back to the pick. (There is often
     an unlabelled gap around such a piece.) A piece NEAR that body stays theirs: it is a real hand reaching over the
-    pick, its arm hidden behind something. (B,H,W) numpy bool; changes both in place."""
+    pick, its arm hidden behind something. So does a big piece: a head above somebody's arm is no stray.
+    (B,H,W) numpy bool; changes both in place."""
     from scipy import ndimage as nd
     for t in range(len(pick)):
         lab, n = nd.label(rival[t])
@@ -474,10 +511,13 @@ def give_back_strays(pick, rival, share=0.6):
             y0, y1 = max(box[0].start - 14, 0), box[0].stop + 14
             x0, x1 = max(box[1].start - 14, 0), box[1].stop + 14
             m = lab[y0:y1, x0:x1] == c
+            if size[c] >= 30 and (box[0].start == 0 or box[1].start == 0 or box[0].stop == lab.shape[0]
+                                  or box[1].stop == lab.shape[1]):
+                continue                                           # it comes in from outside the picture: no stray
             ring = nd.binary_dilation(m, iterations=12) & ~m
             mine = float(pick[t, y0:y1, x0:x1][ring].mean()) if ring.any() else 0.0
             body = float((lab[y0:y1, x0:x1] == main)[ring].mean()) if ring.any() else 0.0
-            yes = size[c] < 30 or (mine > 0.15 and mine / max(mine + body, 1e-6) > share)
+            yes = size[c] < 30 or (size[c] < 0.25 * size[main] and mine > 0.15 and mine / max(mine + body, 1e-6) > share)
             if yes and size[c] >= 30:
                 if away is None:
                     away = nd.distance_transform_edt(lab != main)

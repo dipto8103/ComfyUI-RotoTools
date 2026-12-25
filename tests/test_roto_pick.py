@@ -110,6 +110,26 @@ def test_people_are_settled_one_by_one(rp):
     assert torch.equal(alone[0], tr[:, 0]) and not alone[1].any()
 
 
+def test_an_unsure_hand_goes_to_the_owner_of_its_dots(rp):
+    h, w = 200, 300
+    me, hand = disc(h, w, 100, 100, 80), disc(h, w, 110, 100, 25)
+    y, x = np.mgrid[:h, :w]
+    dots = hand & (x % 4 == 0) & (y % 3 == 0)
+    p, r = rp.settle_overlaps((me & ~dots)[None].copy(), hand[None].copy())     # the dots are only theirs
+    assert r[0][hand].mean() > 0.98 and p[0][hand].mean() < 0.02
+    p, r = rp.settle_overlaps(me[None].copy(), (hand & ~dots)[None].copy())     # the dots are only mine
+    assert p[0][hand].mean() > 0.98 and not (p & r).any()
+
+
+def test_a_hand_from_outside_the_picture_is_no_stray(rp):
+    h, w = 200, 200
+    me, friend = disc(h, w, 150, 100, 90), disc(h, w, 0, 100, 50)
+    hand = np.zeros((h, w), bool)
+    hand[185:200, 130:160] = True
+    p, r = rp.give_back_strays((me & ~hand)[None].copy(), (friend | hand)[None].copy())
+    assert r[0][hand].all() and not p[0][hand].any()
+
+
 def test_crumbs_go_to_the_side_they_lie_in(rp):
     h = w = 400
     me, friend = disc(h, w, 130, 200, 90), disc(h, w, 310, 200, 60)
@@ -130,15 +150,27 @@ def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):
     assert all(torch.equal(f, a) for f in rp.steady(clip))
 
 
-def test_a_fast_hand_is_not_voted_away(rp):
-    hair, hand = torch.from_numpy(disc(60, 120, 60, 30, 26)), torch.from_numpy(disc(60, 120, 60, 30, 10))
-    clip = torch.stack([hair, hair & ~hand, hair])                     # the hand covers the hair on one frame only
-    still = torch.full((3, 60, 120, 3), 0.3)
-    moving = still.clone()
-    moving[1][hand] = 0.8
-    assert torch.equal(rp.steady(clip, still)[1], hair)                # nothing moved: a mistake, repaired
-    a = rp.steady(clip, moving)[1]
-    assert not a[torch.from_numpy(disc(60, 120, 60, 30, 9))].any() and torch.equal(clip[1], hair & ~hand)
+def test_a_fast_hand_is_not_voted_away_but_mistakes_are(rp):
+    h, w = 270, 480
+    hair, hand = torch.from_numpy(disc(h, w, 240, 135, 110)), torch.from_numpy(disc(h, w, 240, 135, 45))
+    clip = torch.stack([hair, hair & ~hand, hair])                     # a hole on one frame only
+    rows = (0.25 + 0.15 * torch.sin(torch.arange(h + 9) * 1.3))[:, None, None].expand(h + 9, w, 3)
+    camera = torch.stack([rows[k * 2:k * 2 + h] for k in range(3)])    # strands, and the camera moves 2 px per frame
+    assert torch.equal(rp.steady(clip, camera)[1], hair)               # nothing is there: a mistake, repaired
+    skin = camera.clone()
+    skin[1][hand] = torch.tensor([0.85, 0.65, 0.5])
+    a = rp.steady(clip, skin)[1]
+    assert not a[torch.from_numpy(disc(h, w, 240, 135, 38))].any()     # a hand is there: it stays out
+
+
+def test_a_head_above_an_arm_is_no_stray(rp):
+    h, w = 200, 200
+    arm = np.zeros((h, w), bool)
+    arm[90:120, 10:190] = True                                         # my arm around her: her head above, body below
+    head, body = disc(h, w, 100, 45, 40), np.zeros((h, w), bool)
+    body[150:200, 40:160] = True
+    p, r = rp.give_back_strays(arm[None].copy(), (head | body)[None].copy())
+    assert r[0][head & ~arm].all() and not p[0][head & ~arm].any()
 
 
 def test_gaps_between_curls_are_opened_and_clean_edges_stay(rp):
