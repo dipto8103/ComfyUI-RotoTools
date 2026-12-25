@@ -347,6 +347,15 @@ def test_with_everybody_picked_nobody_who_comes_later_is_left_out(rp, monkeypatc
     assert float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum()) and float((pick & a).sum()) > 0.95 * float(a.sum())
 
 
+def test_a_cut_is_noticed_and_a_fast_pan_is_not(rp):
+    a, b = torch.rand(1, 64, 64, 3).expand(6, -1, -1, -1), torch.rand(1, 64, 64, 3).expand(5, -1, -1, -1)
+    assert rp.find_cuts(torch.cat([a, b])) == [6] and rp.find_cuts(a) == [] and rp.find_cuts(a[:1]) == []
+    ramp = torch.linspace(0, 1, 512)[None, :, None].expand(64, -1, 3)
+    wave = (ramp * 40).sin() * 0.5 + 0.5
+    pan = torch.stack([wave[:, s:s + 128] for s in [0, 0, 0, 5, 20, 45, 70, 90, 100, 104, 104]])
+    assert rp.find_cuts(pan) == []
+
+
 def test_a_click_belongs_to_its_frame(rp):
     c = rp.RotoPick._clicked
     assert c("[[0.1,0.2,1],[0.3,0.4,0],[0.5,0.6,1,40]]", 7) == [([(0.1, 0.2)], [(0.3, 0.4)], 7), ([(0.5, 0.6)], [], 40)]

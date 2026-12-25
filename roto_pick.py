@@ -259,6 +259,18 @@ class Cast:
         return self.bits[i].any((1, 2))
 
 
+def find_cuts(images):
+    """first frames of new shots inside the clip: a jump much bigger than the frames around it (a fast pan is a row of
+    big jumps, so it does not count; brightness and contrast are taken out, so a flash of light does not either)"""
+    x = images[:, ::16, ::16, :3].float().cpu()
+    if len(x) < 3:
+        return []
+    x = x - x.mean((1, 2), keepdim=True)
+    x = x / (x.flatten(1).std(1)[:, None, None, None] + 0.02)
+    d = (x[1:] - x[:-1]).abs().flatten(1).mean(1).tolist()
+    return [i + 1 for i, v in enumerate(d) if v > 0.4 and v > 3 * max(d[max(0, i - 2):i] + d[i + 1:i + 3])]
+
+
 def more_people(model, clip, images, known, every=12):
     """is there a frame with more people than `known`? (a quick look at every 12th)"""
     for found in search_clip(model, {"person": _cond(clip, "person", 24)}, images[::every], 0.6):
@@ -984,6 +996,10 @@ class RotoPick:
                 extra[len(extra)] = _SEEN["clicks"][k]
             where = [(cast, order[i]) for i in mine] + [(e, 0) for e in extra.values()] + [(cast, order[i]) for i in rest]
         ui = self._preview(images, shown, chosen, at, where[:len(shown)] if cast is not None else None)
+        ui["cuts"] = cuts = find_cuts(images) if not surface else []
+        if cuts:
+            print("[RotoPick] WARNING: this clip has a cut at frame %s. After a cut a number can land on somebody else: use one "
+                  "clip per shot." % ", ".join(str(c + 1) for c in cuts))
         if only_find:
             print("[RotoPick] %s | found %d%s | %.1f s" % (find, len(shown), "" if cast is None else ", %d of them come in later or "
                   "were found on another frame" % sum(a != at for _, _, a in shown), time.time() - t0))

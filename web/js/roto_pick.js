@@ -132,7 +132,8 @@ function setupNode(node) {
         const missed = st.data.names.map((_, i) => i + 1).filter((i) => !on.has(i) && (st.data.first?.[i - 1] ?? 0) > st.data.at);
         info.textContent = st.stale ? "Changed: press Find to update." :
             n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""} · frame ${st.at + 1} / ${st.data.total}` +
-                (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") :
+                (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") +
+                (st.data.cuts?.length ? ` · ⚠ CUT at frame ${st.data.cuts.map((c) => c + 1).join(", ")}: numbers can change person there, use one clip per shot` : "") :
                 "Nothing found: try another word or a lower confidence.";
     }
 
