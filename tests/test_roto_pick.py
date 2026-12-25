@@ -1,0 +1,123 @@
+import importlib
+import os
+import sys
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")      # CI has no torch: these run where ComfyUI is
+pytest.importorskip("scipy")
+
+
+@pytest.fixture
+def rp(nodes_mod, monkeypatch):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    mod = importlib.import_module("roto_pick")
+    monkeypatch.setattr(mod, "_device", lambda: torch.device("cpu"))
+    return mod
+
+
+def disc(h, w, cx, cy, r):
+    y, x = np.mgrid[0:h, 0:w]
+    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+
+def test_words_and_numbers(rp):
+    assert rp.split_terms("person, red car;hair\nPerson ,, ") == ["person", "red car", "hair"]
+    assert rp.parse_numbers("1, 3-5") == {1, 3, 4, 5} and rp.parse_numbers("2 4") == {2, 4}
+    assert rp.parse_numbers("") == set() and rp.parse_numbers("x") == set()
+    assert rp._is_surface(["sky"]) and rp._is_surface(["wet floor", "sky"])
+    assert not rp._is_surface(["person"]) and not rp._is_surface(["sky", "person"]) and not rp._is_surface([])
+    assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)]), ([(0.5, 0.5)], [])]
+    assert rp.RotoPick._clicked("not json") == [] and rp.RotoPick._clicked("") == []
+
+
+def test_the_same_thing_found_twice_counts_once(rp):
+    a, b = torch.from_numpy(disc(60, 80, 30, 30, 15)), torch.from_numpy(disc(60, 80, 31, 30, 15))
+    c = torch.from_numpy(disc(60, 80, 65, 30, 8))
+    assert len(rp.dedupe([a, b, c])) == 2
+
+
+def test_grow_distance_and_blur(rp):
+    m = torch.from_numpy(disc(64, 64, 32, 32, 10))[None]
+    assert int((rp.grow(m, 5) > 0).sum()) > int(m.sum()) > int((rp.grow(m, -4) > 0).sum()) > 0
+    d = rp.distance(m, 20)
+    assert float(d[0, 32, 32]) == 0 and 5 <= float(d[0, 32, 48]) <= 7 and float(d.max()) <= 20
+    x = rp.blur(torch.ones(1, 20, 20), 2.0)
+    assert torch.allclose(x, torch.ones_like(x), atol=1e-5)
+
+
+def test_hidden_things_are_gone_and_pick_and_background_untouched(rp):
+    h, w = 90, 160
+    img = torch.full((2, h, w, 3), 0.5)
+    pick = torch.from_numpy(np.stack([disc(h, w, 50, 45, 20)] * 2))
+    hide = torch.from_numpy(np.stack([disc(h, w, 110, 45, 20)] * 2))
+    img[pick] = torch.tensor([1.0, 0.0, 0.0])
+    img[hide] = torch.tensor([0.0, 0.0, 1.0])
+    out = rp.build_view(img, pick, hide, 4)
+    assert torch.allclose(out[pick], img[pick]) and torch.allclose(out[:, :, :20], img[:, :, :20])
+    assert float((out[hide] - 0.5).abs().max()) < 0.06                 # filled with the background around it
+    assert torch.equal(rp.build_view(img, pick, torch.zeros_like(hide), 4), img)
+
+
+def test_a_stray_hand_goes_back_but_a_real_arm_in_front_stays(rp):
+    h, w = 120, 200
+    me = disc(h, w, 60, 60, 45)
+    hand = disc(h, w, 60, 60, 10)
+    other = disc(h, w, 160, 60, 30)
+    arm = np.zeros((h, w), bool)
+    arm[80:92, 70:160] = True                                          # reaches over me from the other one's body
+    pick, rival = rp.give_back_strays((me & ~disc(h, w, 60, 60, 13) & ~arm)[None].copy(), (other | hand | arm)[None].copy())
+    assert pick[0][hand].all() and not rival[0][hand].any()            # even with an unlabelled gap around it
+    assert rival[0][arm].all() and not pick[0][arm].any()
+
+
+def test_kind_is_guessed(rp):
+    person = torch.from_numpy(disc(100, 100, 50, 50, 40))
+    hair, other = torch.from_numpy(disc(100, 100, 50, 25, 14)), torch.from_numpy(disc(100, 100, 5, 5, 5))
+    g = rp.RotoPick._guess_kind
+    assert g(["hair"], hair, [person]) == rp.PART and g(["person"], person, [person]) == rp.WHOLE
+    assert g(["ball"], other, [person]) == rp.WHOLE and g(["sky"], other, [person]) == rp.SURFACE
+
+
+def soft_disc(h, w, cx, cy, r, s=3.0):
+    y, x = np.mgrid[0:h, 0:w]
+    return np.clip((r + s - np.hypot(x - cx, y - cy)) / (2 * s), 0, 1).astype(np.float32)
+
+
+def test_finish_keeps_only_the_pick_and_removes_the_halo(rp):
+    h, w = 100, 180
+    a, b = soft_disc(h, w, 55, 50, 25), soft_disc(h, w, 125, 50, 25)
+    red, blue, white = np.float32([.8, .1, .1]), np.float32([.1, .1, .8]), np.float32([1, 1, 1])
+    img = white * (1 - a - b)[..., None] + red * a[..., None] + blue * b[..., None]
+    matte = np.repeat((a + b)[None, ..., None], 3, -1)
+    pick = {"pick": torch.from_numpy(a > .5)[None], "hide": torch.from_numpy(b > .5)[None], "kind": rp.WHOLE, "px": 1.0}
+    img, matte = torch.from_numpy(img)[None].float(), torch.from_numpy(matte)
+    rgba, alpha = rp.RotoFinish().finish(img, matte, True, 1.0, 0.0, pick)
+    al = alpha[0].numpy()
+    assert rgba.shape == (1, h, w, 4) and al[b > .1].max() < 0.02      # the other one is gone
+    assert np.abs(al - a)[a > .02].mean() < 0.06                       # mine keeps LTX's soft edge
+    edge = (al > .2) & (al < .9)
+    clean, raw = rgba[0, ..., :3].numpy()[edge], img[0].numpy()[edge]
+    assert np.abs(clean - red).max() < 0.25 and np.abs(clean - red).mean() < 0.4 * np.abs(raw - red).mean()
+    same = rp.RotoFinish().finish(img, matte, False, 1.0, 0.0)[0]      # no pick, no cleaning: as before
+    assert torch.allclose(same[..., :3], img) and np.allclose(same[0, ..., 3].numpy(), a + b, atol=1e-5)
+    with pytest.raises(ValueError):
+        rp.RotoFinish().finish(img, matte[:, :50], True, 1.0, 0.0)
+
+
+def test_sky_is_cut_around_the_person_by_ltx(rp):
+    h, w = 100, 160
+    person = soft_disc(h, w, 80, 70, 28)
+    sky = np.zeros((h, w), bool)
+    sky[:60] = True
+    img = np.where(sky[..., None], np.float32([.5, .7, 1]), np.float32([.3, .25, .2])) * (1 - person[..., None]) + .1 * person[..., None]
+    pick = {"pick": torch.from_numpy(sky & (person < .3))[None], "hide": torch.zeros(1, h, w, dtype=torch.bool), "kind": rp.SURFACE, "px": 1.0}
+    al = rp.RotoFinish().finish(torch.from_numpy(img)[None].float(), torch.from_numpy(np.repeat(person[None, ..., None], 3, -1)), False, 1.0, 0.0, pick)[1][0].numpy()
+    assert al[5:30, 5:155].min() > 0.95 and al[85:, :30].max() < 0.05 and al[70, 80] < 0.02
+
+
+def test_switched_off_changes_nothing(rp):
+    img = torch.rand(3, 20, 30, 3)
+    out = rp.RotoPick().pick(img, None, None, False, "person", "", 0, "auto", 0.4, 8)
+    assert out["result"][0] is img and out["ui"]["rotopick"][0] == {"off": True}
