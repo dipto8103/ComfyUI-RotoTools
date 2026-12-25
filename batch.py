@@ -398,8 +398,9 @@ def reset_attempts():
 
 
 def only_looking(prompt):
-    """True for the job of Roto Pick's Find button: it shows the next shot, it does not roto it"""
-    return any(n.get("class_type") == "RotoPick" and (n.get("inputs") or {}).get("only_find") is True
+    """True for the jobs of Roto Pick's Load video and Find buttons: they show the next shot, they do not roto it"""
+    return any(n.get("class_type") == "RotoPickFrames" or
+               n.get("class_type") == "RotoPick" and (n.get("inputs") or {}).get("only_find") is True
                for n in (prompt or {}).values() if isinstance(n, dict))
 
 

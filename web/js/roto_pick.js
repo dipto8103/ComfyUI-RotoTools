@@ -1,7 +1,8 @@
 // ComfyUI-RotoTools: the picker on "Roto Pick (SAM 3.1)".
-// Find runs only this node; SAM's finds come back as one picture + a map of object numbers. Clicking an object
-// puts it in / takes it out of `keep` (no new run needed); clicking where nothing was found adds a click point,
-// which the next Find turns into an object.
+// Load video shows every frame (no SAM, seconds): scrub, click a person on any frame, Run. Find runs only this node too and
+// numbers everybody in the clip. Each frame comes as a picture + a map of object numbers. Clicking an object puts it in /
+// takes it out of `keep` (no new run needed); clicking where nothing was found adds a click point, which the next Find or
+// Run turns into an object and follows to the start and to the end of the clip.
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
@@ -16,6 +17,8 @@ const CSS = `
 .rtp-bar .rtp-find { background:#2d5a8a; border-color:#4a7fb5; font-weight:bold; }
 .rtp-bar button:disabled { opacity:.5; cursor:wait; }
 .rtp-bar input[type=range] { flex:1 1 90px; min-width:70px; }
+.rtp-frame { min-width:74px; text-align:center; font-weight:bold; color:#fff; }
+.rtp:focus { outline:none; }
 .rtp-info { flex:1 1 200px; min-width:0; line-height:1.25; }
 .rtp-view { flex:1 1 auto; min-height:120px; position:relative; background:#000; }
 .rtp-view canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; cursor:pointer; }
@@ -57,6 +60,8 @@ function setupNode(node) {
     for (const w of [cw, of]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
 
     const root = el("div", "rtp"), bar = el("div", "rtp-bar"), view = el("div", "rtp-view"), chips = el("div", "rtp-chips");
+    const load = el("button", "rtp-find", "🎞 Load video");
+    load.title = "Show every frame of the video, without searching. Then move to any frame and click the person to roto";
     const find = el("button", "rtp-find", "🔍 Find");
     find.title = "Look through the whole clip for the words in `find` (only this node runs). Everybody gets a number, also who comes in later";
     const all = el("button", null, "All"), noClicks = el("button", null, "Clear clicks");
@@ -65,29 +70,36 @@ function setupNode(node) {
     const slider = el("input");
     slider.type = "range";
     slider.min = 0;
-    slider.title = "Move through the clip; click a person on any frame";
+    slider.step = 1;
+    slider.title = "Move through the video, frame by frame (or the arrow keys); click a person on any frame";
+    const back = el("button", null, "◀"), next = el("button", null, "▶"), where = el("span", "rtp-frame", "");
+    back.title = "One frame back (left arrow; with Shift 10)";
+    next.title = "One frame on (right arrow; with Shift 10)";
     const info = el("span", "rtp-info", "");
-    const canvas = el("canvas"), msg = el("div", "rtp-msg", "Type what to roto in `find`, then press Find.");
-    bar.append(find, all, noClicks, slider, info);
+    const canvas = el("canvas"), msg = el("div", "rtp-msg", "Press Load video, move to any frame and click the person to roto. Or press Find to number everybody.");
+    bar.append(load, find, all, noClicks, back, slider, next, where, info);
     view.append(canvas, msg);
     root.append(bar, view, chips);
-    const st = { data: null, views: [], v: 0, img: null, ids: null, w: 0, h: 0, centers: [], sizes: [], stale: false, added: 0 };
+    root.tabIndex = -1;
+    const st = { data: null, at: 0, want: 0, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, moved: false };
 
     const clicks = () => { try { return JSON.parse(cw?.value || "[]"); } catch { return []; } };
+    const only = () => clicks().filter((c) => c[2] && c[4] === 1);       // clicked before anything was searched: just these
     const chosen = () => {
+        if (only().length && st.data?.chosen && !st.data.frames) return new Set(st.data.chosen);
         const n = st.data?.names.length ?? 0, k = parseKeep(W("keep")?.value).filter((i) => i <= n);
         return new Set(k.length || String(W("keep")?.value || "").trim() ? k : Array.from({ length: n }, (_, i) => i + 1));
     };
 
     function draw() {
         if (!st.img) return;
-        const on = chosen(), g = canvas.getContext("2d"), { w, h } = st;
+        const plain = st.data.frames, on = chosen(), g = canvas.getContext("2d"), { w, h } = st;
         canvas.width = w;
         canvas.height = h;
         g.drawImage(st.img, 0, 0, w, h);
         const o = g.getImageData(0, 0, w, h), d = o.data;
-        for (let p = 0, i = 0; p < st.ids.length; p++, i += 4) {
-            const id = st.ids[p];
+        for (let p = 0, i = 0; !plain && p < w * h; p++, i += 4) {
+            const id = st.ids ? st.ids[p] : 0;
             if (id && on.has(id)) {
                 const c = COLORS[(id - 1) % COLORS.length];
                 for (let k = 0; k < 3; k++) d[i + k] = d[i + k] * 0.5 + c[k] * 0.5;
@@ -96,7 +108,7 @@ function setupNode(node) {
                 for (let k = 0; k < 3; k++) d[i + k] *= f;
             }
         }
-        g.putImageData(o, 0, 0);
+        if (!plain) g.putImageData(o, 0, 0);
         const fs = Math.max(13, Math.round(h / 24));
         g.font = `bold ${fs}px sans-serif`;
         g.textAlign = "center";
@@ -128,16 +140,28 @@ function setupNode(node) {
             c.addEventListener("click", () => { best(i + 1); toggle(i + 1); });
             chips.append(c);
         });
-        const n = st.data.names.length;
+        const n = st.data.names.length, pts = clicks().filter((c) => c[2]), cuts = st.data.cuts ?? [];
         const missed = st.data.names.map((_, i) => i + 1).filter((i) => !on.has(i) && (st.data.first?.[i - 1] ?? 0) > st.data.at);
-        info.textContent = st.stale ? "Changed: press Find to update." :
-            n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""} · frame ${st.at + 1} / ${st.data.total}` +
-                (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") +
-                (st.data.cuts?.length ? ` · ⚠ CUT at frame ${st.data.cuts.map((c) => c + 1).join(", ")}: numbers can change person there, use one clip per shot` : "") :
-                "Nothing found: try another word or a lower confidence.";
+        const fr = (c) => (c[3] ?? st.data.at) + 1;
+        where.textContent = `${st.want + 1} / ${st.data.total}`;
+        info.textContent = (st.stale && !plain ? "Changed: press Find to see it, or just Run." :
+            plain ? (pts.length ? `${pts.length} clicked (frame ${pts.map(fr).join(", ")}). Press Run: followed to the start and the end. Find shows the masks first.` :
+                "Move to any frame and click the person to roto.") :
+                n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""}` +
+                    (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") :
+                    "Nothing found: try another word or a lower confidence.") +
+            (cuts.length ? ` · ⚠ CUT at frame ${cuts.map((c) => c + 1).join(", ")}: a person can be lost or mixed up there, use one clip per shot` : "");
+    }
+
+    // the clicks the last run has turned into numbers become plain numbers in `keep`
+    function settle(d) {
+        if (!d?.clicks || !clicks().some((c) => c[4])) return;
+        set("keep", d.chosen.length === d.names.length ? "" : d.chosen.join(","));
+        set("clicks", d.clicks.length ? JSON.stringify(d.clicks) : "");
     }
 
     function toggle(id) {
+        if (!st.stale) settle(st.data);
         const n = st.data.names.length, typed = String(W("keep")?.value || "").trim();
         let k = chosen();
         if (!typed) k = new Set([id]);          // everything was picked: the first click picks just this one
@@ -148,51 +172,78 @@ function setupNode(node) {
         draw();
     }
 
-    // the slider: the nearest of the frames that came with Find
-    function look(frame) {
-        const k = st.views.reduce((b, v, i) => Math.abs(v.at - frame) < Math.abs(st.views[b].at - frame) ? i : b, 0);
-        Object.assign(st, { v: k }, st.views[k]);
-    }
+    const maps = new Map();                      // decoded number maps, the last 60 frames looked at
     function best(id) {
-        if (st.centers[id - 1]) return;
-        const v = st.views.reduce((b, x) => (x.sizes[id] || 0) > (b?.sizes[id] || 0) ? x : b, null);
-        if (v) { look(v.at); slider.value = v.at; st.moved = true; }
+        const at = st.data.best?.[id - 1];
+        if (!st.centers[id - 1] && at != null) go(at);
     }
 
     const url = (f) => api.apiURL(`/view?filename=${encodeURIComponent(f.filename)}&type=temp&subfolder=`);
     const loadImg = (f) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url(f); });
+    async function decode(v, names) {
+        const img = await (v.pic ??= loadImg(v.frame).catch((e) => { v.pic = null; throw e; }));
+        if (maps.has(v)) return maps.get(v);
+        const [w, h] = st.data.size, c = el("canvas"), out = { img, w, h, ids: null, centers: names.map(() => null) };
+        if (v.ids) {
+            const map = await loadImg(v.ids);
+            c.width = w;
+            c.height = h;
+            const g = c.getContext("2d", { willReadFrequently: true });
+            g.drawImage(map, 0, 0);
+            const px = g.getImageData(0, 0, w, h).data, sx = [], sy = [], ct = [];
+            out.ids = new Uint8Array(w * h);
+            for (let i = 0; i < out.ids.length; i++) {
+                const k = out.ids[i] = px[i * 4];
+                if (k) { sx[k] = (sx[k] || 0) + i % w; sy[k] = (sy[k] || 0) + Math.floor(i / w); ct[k] = (ct[k] || 0) + 1; }
+            }
+            out.centers = names.map((_, i) => ct[i + 1] ? [sx[i + 1] / ct[i + 1], sy[i + 1] / ct[i + 1]] : null);
+        }
+        maps.set(v, out);
+        if (maps.size > 60) maps.delete(maps.keys().next().value);
+        return out;
+    }
+    // show this frame; while the slider is dragged fast only the last one asked for is drawn
+    async function go(frame) {
+        const d = st.data;
+        if (!d) return;
+        st.want = Math.min(Math.max(Math.round(frame), 0), d.total - 1);
+        slider.value = st.want;
+        where.textContent = `${st.want + 1} / ${d.total}`;
+        if (st.going) return st.going;
+        st.going = (async () => {
+            try {
+                for (let at = -1; at !== st.want;) {
+                    if (st.data !== d) return;
+                    at = st.want;
+                    const v = await decode(d.views[at], d.names);
+                    if (st.data !== d) return;
+                    Object.assign(st, v, { at });
+                    draw();
+                }
+            } finally { st.going = null; }
+        })();
+        return st.going;
+    }
     async function show(d) {
         view.classList.remove("busy");
-        find.disabled = false;
+        load.disabled = find.disabled = false;
         if (d.off) { msg.textContent = "Switched OFF: LTX decides what to roto, as before."; msg.style.display = ""; return; }
         try {
-            const views = await Promise.all((d.views ?? [d]).map(async (v) => {
-                const [img, map] = await Promise.all([loadImg(v.frame), loadImg(v.ids)]);
-                const c = el("canvas");
-                c.width = map.naturalWidth;
-                c.height = map.naturalHeight;
-                const g = c.getContext("2d", { willReadFrequently: true });
-                g.drawImage(map, 0, 0);
-                const px = g.getImageData(0, 0, c.width, c.height).data, ids = new Uint8Array(c.width * c.height);
-                const sx = [], sy = [], ct = [];
-                for (let i = 0; i < ids.length; i++) {
-                    const k = ids[i] = px[i * 4];
-                    if (k) { sx[k] = (sx[k] || 0) + i % c.width; sy[k] = (sy[k] || 0) + Math.floor(i / c.width); ct[k] = (ct[k] || 0) + 1; }
-                }
-                return { at: v.at, img, ids, w: c.width, h: c.height, sizes: ct,
-                    centers: d.names.map((_, i) => ct[i + 1] ? [sx[i + 1] / ct[i + 1], sy[i + 1] / ct[i + 1]] : null) };
-            }));
-            Object.assign(st, { data: d, views, stale: false });
+            const stay = st.moved && st.data?.total === d.total ? st.want : d.at;        // stay where the user was looking
+            while (st.going) { const g = st.going; st.data = null; await g.catch(() => {}); }
+            maps.clear();
+            Object.assign(st, { data: d, stale: false });
             slider.max = Math.max(d.total - 1, 0);
-            const was = views.length > 1 && st.moved ? Number(slider.value) : d.at;      // stay where the user was looking
-            st.moved = false;
-            look(was);
-            slider.value = st.at;
+            await go(stay);
             msg.style.display = "none";
-            draw();
+            (async () => {                       // fetch the other pictures ahead, a few at a time: smooth scrubbing
+                for (let i = 0; i < d.views.length && st.data === d; i += 6) {
+                    await Promise.all(d.views.slice(i, i + 6).map((v) => (v.pic ??= loadImg(v.frame)).catch(() => { v.pic = null; })));
+                }
+            })();
         } catch (e) {
             console.error("[RotoTools] pick preview", e);
-            msg.textContent = "Preview not available, press Find.";
+            msg.textContent = "Preview not available, press Load video or Find.";
             msg.style.display = "";
         }
     }
@@ -202,16 +253,27 @@ function setupNode(node) {
         const r = canvas.getBoundingClientRect(), k = Math.min(r.width / st.w, r.height / st.h);
         const x = (e.clientX - r.left - (r.width - st.w * k) / 2) / k, y = (e.clientY - r.top - (r.height - st.h * k) / 2) / k;
         if (x < 0 || y < 0 || x >= st.w || y >= st.h) return;
-        const id = st.ids[Math.floor(y) * st.w + Math.floor(x)];
+        root.focus({ preventScroll: true });
+        const id = st.ids?.[Math.floor(y) * st.w + Math.floor(x)];
         if (id && !e.shiftKey && !e.altKey) return toggle(id);
-        const pts = clicks();
-        pts.push([+(x / st.w).toFixed(4), +(y / st.h).toFixed(4), e.altKey ? 0 : 1, st.at]);
-        if (!e.altKey) st.added++;
-        set("clicks", JSON.stringify(pts));
+        let pts = clicks();
+        const at = st.at, again = pts.findIndex((c) => c[2] && c[3] === at && Math.hypot(c[0] * st.w - x, c[1] * st.h - y) < 12);
+        if (again >= 0 && !e.altKey) {           // clicked on its own mark: take it back, with its "not this" points
+            let end = again + 1;
+            while (end < pts.length && !pts[end][2]) end++;
+            pts.splice(again, end - again);
+        } else {
+            // before a search: roto what is clicked and nothing else (1); after it: this one too (2)
+            const first = st.data.frames || only().length > 0;
+            if (first && !only().length) { set("keep", ""); pts = []; }
+            pts.push([+(x / st.w).toFixed(4), +(y / st.h).toFixed(4), e.altKey ? 0 : 1, at, first ? 1 : 2, first && !e.shiftKey ? 0 : 1]);
+        }
+        set("clicks", pts.length ? JSON.stringify(pts) : "");
         st.stale = true;
         draw();
     });
-    canvas.title = "Click an object: pick it / leave it out.  Click empty space (or Shift-click anywhere): add that thing.  " +
+    canvas.title = "Click a person or thing on any frame: it is followed to the start and to the end. Click again to take it out.  " +
+        "Shift-click: only the exact thing under the mouse (a hat, not the whole person).  " +
         "Alt-click: this spot does not belong to the thing clicked last.";
     // ComfyUI hands results to the nodes only for jobs it queued itself, so wait for this one here
     async function result(job, me) {
@@ -227,47 +289,60 @@ function setupNode(node) {
             gone = [...q.queue_running, ...q.queue_pending].some((x) => x[1] === job) ? 0 : gone + 1;
         }
     }
-    find.addEventListener("click", async () => {
-        view.classList.add("busy");
-        find.disabled = true;
-        info.textContent = "Looking through the clip…";
-        // A job of its own with only this node and what feeds it. Not app.queuePrompt(): other node packs wrap that and
-        // lose the "only this node" part (the whole workflow ran), and it moves the batch on to the next shot.
-        try {
-            const { output, workflow } = await app.graphToPrompt();
-            const me = Object.keys(output).find((k) => k === String(node.id) || k.endsWith(":" + node.id));
-            const part = {}, todo = me ? [me] : [];
-            while (todo.length) {
-                const id = todo.pop();
-                if (part[id] || !output[id]) continue;
-                part[id] = output[id];
-                for (const v of Object.values(output[id].inputs)) if (Array.isArray(v) && v.length === 2) todo.push(String(v[0]));
-            }
-            if (!me) throw new Error("the node is switched off (bypassed or muted)");
-            part[me] = { ...part[me], inputs: { ...part[me].inputs, only_find: true } };
-            const job = (await api.queuePrompt(-1, { output: part, workflow })).prompt_id;
-            const d = await result(job, me);
-            if (!d) throw new Error("no shot came in (all done or left out?)");
-            // something was added by a click while only some were picked: pick the new one too
-            const k = parseKeep(W("keep")?.value), extra = d.names.map((t, i) => t === "clicked" ? i + 1 : 0).filter(Boolean);
-            if (k.length && st.added) set("keep", [...new Set([...k, ...extra.slice(-st.added)])].sort((x, y) => x - y).join(","));
-            st.added = 0;
-            await show(d);
-        } catch (e) {
-            console.error("[RotoTools] find", e);
-            node.rotoPick.failed();
-            info.textContent = "Find did not work: " + (e?.response?.error?.message || e?.message || e);
+    // A job of its own with only this node and what feeds it. Not app.queuePrompt(): other node packs wrap that and
+    // lose the "only this node" part (the whole workflow ran), and it moves the batch on to the next shot.
+    async function look(change) {
+        const { output, workflow } = await app.graphToPrompt();
+        const me = Object.keys(output).find((k) => k === String(node.id) || k.endsWith(":" + node.id));
+        if (!me) throw new Error("the node is switched off (bypassed or muted)");
+        output[me] = change(output[me]);
+        const part = {}, todo = [me];
+        while (todo.length) {
+            const id = todo.pop();
+            if (part[id] || !output[id]) continue;
+            part[id] = output[id];
+            for (const v of Object.values(output[id].inputs)) if (Array.isArray(v) && v.length === 2) todo.push(String(v[0]));
         }
-    });
+        const d = await result((await api.queuePrompt(-1, { output: part, workflow })).prompt_id, me);
+        if (!d) throw new Error("no shot came in (all done or left out?)");
+        return d;
+    }
+    async function press(text, name, job) {
+        view.classList.add("busy");
+        load.disabled = find.disabled = true;
+        info.textContent = text;
+        try { await job(); } catch (e) {
+            console.error("[RotoTools]", name, e);
+            node.rotoPick.failed();
+            info.textContent = name + " did not work: " + (e?.response?.error?.message || e?.message || e);
+        }
+    }
+    load.addEventListener("click", () => press("Loading the video…", "Load video", async () => {
+        const d = await look((n) => ({ class_type: "RotoPickFrames", inputs: { images: n.inputs.images }, _meta: n._meta }));
+        st.moved = st.moved && st.data?.total === d.total;
+        await show(d);
+    }));
+    find.addEventListener("click", () => press("Looking through the clip…", "Find", async () => {
+        const sent = cw?.value, d = await look((n) => ({ ...n, inputs: { ...n.inputs, only_find: true } }));
+        if (cw?.value === sent) settle(d);
+        await show(d);
+    }));
     all.addEventListener("click", () => { set("keep", ""); draw(); });
     noClicks.addEventListener("click", () => {
         const k = parseKeep(W("keep")?.value), gone = (i) => st.data?.names[i - 1] === "clicked";
         if (k.some(gone)) set("keep", k.filter((i) => !gone(i)).join(","));      // their numbers go too
-        set("clicks", ""); st.added = 0; st.stale = !!st.data; draw();
+        set("clicks", ""); st.stale = !!st.data; draw();
     });
-    slider.addEventListener("input", () => { if (st.views.length > 1) { look(Number(slider.value)); st.moved = true; draw(); } });
-    slider.addEventListener("change", () => {       // only one frame is known (a surface, or the result of a Run)
-        if (st.views.length < 2) { set("pick_frame", Number(slider.value)); st.stale = true; draw(); }
+    const step = (by) => { st.moved = true; go(st.want + by); };
+    slider.addEventListener("input", () => { st.moved = true; go(Number(slider.value)); });
+    back.addEventListener("click", (e) => step(e.shiftKey ? -10 : -1));
+    next.addEventListener("click", (e) => step(e.shiftKey ? 10 : 1));
+    root.addEventListener("keydown", (e) => {
+        const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+        if (!by) return;
+        e.preventDefault();
+        e.stopPropagation();                     // ComfyUI would move the selected node
+        step(by * (e.shiftKey ? 10 : 1));
     });
     for (const n of ["find", "keep", "pick_frame", "confidence", "also_hide"]) {
         const w = W(n);
@@ -278,7 +353,7 @@ function setupNode(node) {
 
     const widget = node.addDOMWidget("roto_pick_view", "rototools_pick", root, { serialize: false, hideOnZoom: false, getMinHeight: () => 260 });
     widget.serialize = false;
-    node.rotoPick = { show, draw, toggle, st, failed: () => { view.classList.remove("busy"); find.disabled = false; } };
+    node.rotoPick = { show, draw, toggle, st, go, failed: () => { view.classList.remove("busy"); load.disabled = find.disabled = false; } };
     node.setSize([Math.max(node.size[0], 520), Math.max(node.size[1], 680)]);
 }
 

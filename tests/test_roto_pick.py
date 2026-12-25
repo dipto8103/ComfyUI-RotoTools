@@ -28,7 +28,7 @@ def test_words_and_numbers(rp):
     assert rp.parse_numbers("") == set() and rp.parse_numbers("x") == set()
     assert rp._is_surface(["sky"]) and rp._is_surface(["wet floor", "sky"])
     assert not rp._is_surface(["person"]) and not rp._is_surface(["sky", "person"]) and not rp._is_surface([])
-    assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)], 0), ([(0.5, 0.5)], [], 0)]
+    assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)], 0, 0, False), ([(0.5, 0.5)], [], 0, 0, False)]
     assert rp.RotoPick._clicked("not json") == [] and rp.RotoPick._clicked("") == []
 
 
@@ -320,8 +320,8 @@ def fake_world(rp, monkeypatch, n=24):
     monkeypatch.setattr(rp, "search_clip", search)
     monkeypatch.setattr(rp, "_cond", lambda *x: None)
     monkeypatch.setattr(rp, "find_objects", lambda model, clip, f, t, c, **k: [m[look(f)[0]] for m in (a, b) if bool(m[look(f)[0]].any())])
-    monkeypatch.setattr(rp.RotoPick, "_preview", staticmethod(lambda images, items, chosen, at, where=None, most=24: {
-        "names": [t for t, _, _ in items], "ats": [x for _, _, x in items]}))
+    monkeypatch.setattr(rp.RotoPick, "_preview", staticmethod(lambda images, items, chosen, at, where=None: {
+        "names": [t for t, _, _ in items], "chosen": [i + 1 for i in chosen], "ats": [x for _, _, x in items]}))
     rp._SEEN.clear()
     return (torch.arange(n).float() / 100)[:, None, None, None].expand(n, 96, 96, 3).clone(), a, b, calls
 
@@ -356,9 +356,48 @@ def test_a_cut_is_noticed_and_a_fast_pan_is_not(rp):
     assert rp.find_cuts(pan) == []
 
 
+def test_somebody_clicked_in_the_middle_is_followed_to_the_start_and_the_end(rp, monkeypatch):
+    """scrub to a frame in the middle, click, Run: nothing was searched before"""
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    node = rp.RotoPick()
+    run = lambda clicks, keep="", **k: node.pick(img, None, None, True, "person", keep, 0, "auto", 0.4, 8, clicks=clicks, **k)
+    got = run("[[0.75,0.5,1,15,1,0]]")                                  # B, who comes in on frame 10
+    pick, ui = got["result"][1]["pick"], got["ui"]["rotopick"][0]
+    assert ui["chosen"] == [2] and ui["clicks"] == [] and ui["names"] == ["person", "person"]       # the number B has anyway
+    assert float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum()) and not bool((pick & a).any())
+    pick = run("[[0.2,0.5,1,15,1,0]]")["result"][1]["pick"]             # A: there from the first to the last frame
+    assert all(float((pick[k] & a[k]).sum()) > 0.9 * float(a[k].sum()) for k in range(len(a))) and not bool((pick & b).any())
+    # nobody was found there: what lies under the click is an object of its own, next to the ones kept
+    c = torch.zeros(96, 96, dtype=torch.bool)
+    c[85:95, 40:55] = True
+    monkeypatch.setattr(rp, "segment_points", lambda model, f, pos, neg: c)
+    ui = run("[[0.5,0.93,1,15,2,1]]", "1", only_find=True)["ui"]["rotopick"][0]
+    assert ui["names"][-1] is None and ui["chosen"] == [1, 3] and ui["clicks"] == [[0.5, 0.93, 1, 15]]
+
+
+def test_every_frame_can_be_scrubbed(rp, monkeypatch, tmp_path):
+    monkeypatch.setattr(rp.folder_paths, "get_temp_directory", lambda: str(tmp_path), raising=False)
+    rp._FRAMES.clear()
+    img = torch.rand(9, 32, 48, 3)
+    d = rp.RotoPickFrames().frames(img)["ui"]["rotopick"][0]
+    assert [v["at"] for v in d["views"]] == list(range(9)) and d["total"] == 9 and d["size"] == [48, 32]
+    assert all((tmp_path / v["frame"]["filename"]).is_file() for v in d["views"])
+    padded = torch.cat([img, img[-1:].expand(6, -1, -1, -1)])                    # what the workflow adds for LTX is not shown
+    assert rp.RotoPickFrames().frames(padded)["ui"]["rotopick"][0]["total"] == 9
+    rp._FRAMES.clear()
+    d = rp.RotoPickFrames().frames(img)["ui"]["rotopick"][0]
+    m = torch.zeros(32, 48, dtype=torch.bool)
+    m[4:20, 4:20] = True
+    cast = rp.Cast()
+    cast.add("person", 5, m, torch.stack([m & (k >= 3) for k in range(9)]))
+    e = rp.RotoPick._preview(img, [("person", m, 5)], [0], 0, [(cast, 0)])
+    assert [v["frame"] for v in e["views"]] == [v["frame"] for v in d["views"]]          # the pictures are written once
+    assert [v["ids"] is not None for v in e["views"]] == [k >= 3 for k in range(9)] and e["first"] == [3]
+
+
 def test_a_click_belongs_to_its_frame(rp):
     c = rp.RotoPick._clicked
-    assert c("[[0.1,0.2,1],[0.3,0.4,0],[0.5,0.6,1,40]]", 7) == [([(0.1, 0.2)], [(0.3, 0.4)], 7), ([(0.5, 0.6)], [], 40)]
+    assert c("[[0.1,0.2,1],[0.3,0.4,0],[0.5,0.6,1,40,1,1]]", 7) == [([(0.1, 0.2)], [(0.3, 0.4)], 7, 0, False), ([(0.5, 0.6)], [], 40, 1, True)]
     assert c("") == [] and c("nonsense") == []
 
 

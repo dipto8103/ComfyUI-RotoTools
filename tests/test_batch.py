@@ -428,6 +428,8 @@ def test_find_button_shows_the_next_shot_without_counting_as_a_try(batch, monkey
                 extensions=batch.DEFAULT_EXTS, recursive=True)
     find = {"1": {"class_type": "RotoPick", "inputs": {"only_find": True}}}
     seen = {batch.LoadVideoBatchFolders().load(**args, prompt=find)["result"][1] for _ in range(5)}
+    load = {"1": {"class_type": "RotoPickFrames", "inputs": {"images": ["2", 0]}}}
+    seen |= {batch.LoadVideoBatchFolders().load(**args, prompt=load)["result"][1] for _ in range(5)}
     assert seen == {"shot1"} and not out.exists()            # five looks: same shot, nothing written or claimed
     run = {"1": {"class_type": "RotoPick", "inputs": {"only_find": False}}}
     names = [batch.LoadVideoBatchFolders().load(**args, prompt=run)["result"][1] for _ in range(3)]

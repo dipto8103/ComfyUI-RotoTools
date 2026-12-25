@@ -845,13 +845,44 @@ def fill_missed(alpha, pick, rgb, px):
 
 
 # ---------------------------------------------------------------- nodes
-def _save_temp(arr, tag, mode=None):
+def _save_temp(arr, tag, ext="png"):
     from PIL import Image
     folder = folder_paths.get_temp_directory()
     os.makedirs(folder, exist_ok=True)
-    name = "rotopick_%s_%s.png" % (tag, "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=8)))
-    Image.fromarray(arr, mode).save(os.path.join(folder, name), compress_level=1)
+    name = "rotopick_%s_%s.%s" % (tag, "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10)), ext)
+    Image.fromarray(arr).save(os.path.join(folder, name), **({"quality": 88} if ext == "jpg" else {"compress_level": 1}))
     return {"filename": name, "subfolder": "", "type": "temp"}
+
+
+def _real_length(images):
+    """frames without the copies of the last one that the workflow adds to reach LTX's 8n+1 (at most 7)"""
+    n = len(images)
+    x = images[-8:, ::8, ::8].float()
+    k = 0
+    while k < min(7, len(x) - 1) and bool((x[-1 - k] - x[-2 - k]).abs().max() < 1e-4):
+        k += 1
+    return n - k
+
+
+_FRAMES = {}      # the pictures of the clip shown last, so that Load, Find and Run write them only once
+
+
+def _frame_files(images):
+    """every frame of the clip as a small picture for the slider: ([file], (w, h))"""
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+    n, (h, w) = _real_length(images), images.shape[1:3]
+    k = min(1.0, 960 / max(h, w))
+    size = (max(1, round(w * k)), max(1, round(h * k)))
+    key = _clip_key(images)
+    there = lambda f: os.path.isfile(os.path.join(folder_paths.get_temp_directory(), f["filename"]))
+    if _FRAMES.get("key") != key or not (there(_FRAMES["files"][0]) and there(_FRAMES["files"][-1])):
+        def one(f):
+            a = (images[f, ..., :3].clamp(0, 1).cpu().numpy() * 255 + 0.5).astype(np.uint8)
+            return _save_temp(np.asarray(Image.fromarray(a).resize(size, Image.BILINEAR)), "frame", "jpg")
+        with ThreadPoolExecutor(6) as pool:
+            _FRAMES.update(key=key, files=list(pool.map(one, range(n))))
+    return _FRAMES["files"], size
 
 
 _SEEN = {}        # who is in the clip that was looked through last: Find does the work, Run takes it from here
@@ -911,7 +942,8 @@ class RotoPick:
             "optional": {
                 "also_hide": ("STRING", {"default": "", "tooltip": "Other things LTX must not roto, by name (horse, umbrella). "
                                                                    "People you did not pick are always hidden."}),
-                # filled by clicks in the preview: [[x, y, 1 or 0, frame], ...] in 0..1; hidden on the node
+                # filled by clicks in the preview: [[x, y, 1 or 0, frame, fresh, exact], ...] in 0..1; hidden on the node.
+                # fresh: 1 = roto only what was clicked (nothing was searched yet), 2 = this one too
                 "clicks": ("STRING", {"default": ""}),
                 # set by the Find button only: show what is there, then stop
                 "only_find": ("BOOLEAN", {"default": False}),
@@ -975,16 +1007,35 @@ class RotoPick:
             order = sorted(range(len(seeds))) + sorted(range(len(seeds), len(cast.objs)), key=lambda i: (start[i], i))
             objs = [(cast.objs[i]["term"], cast.objs[i]["mask"], cast.objs[i]["at"]) for i in order]
         mine = [i for i, (t, _m, _a) in enumerate(objs) if t in terms]
-        clicked = []
-        for pos, neg, f in points:
+        clicked, left, only, also = [], [], [], []
+        for pos, neg, f, fresh, exact in points:
             f = min(max(f, 0), n - 1)
-            m = segment_points(sam_model, images[f:f + 1, ..., :3], pos, neg).cpu()
-            if bool(m.any()):
+            who, m = None, None
+            on = {i: (cast.one(order[i], slice(f, f + 1))[0] if cast is not None else objs[i][1]) for i in mine
+                  if cast is not None or objs[i][2] == f}
+            if not exact and not neg:            # a click on somebody who has a number means that one, all of it
+                (x, y), = pos
+                hit = [i for i, t in on.items() if bool(t[min(int(y * t.shape[0]), t.shape[0] - 1), min(int(x * t.shape[1]), t.shape[1] - 1)])]
+                who = min(hit, key=lambda i: int(on[i].sum())) if hit else None
+            if who is None:
+                m = segment_points(sam_model, images[f:f + 1, ..., :3], pos, neg).cpu()
+                if not bool(m.any()):
+                    continue
+                for i, t in on.items():
+                    s = F.interpolate(m[None, None].float(), size=t.shape, mode="area")[0, 0] > 0.5
+                    if not exact and float((s & t).sum()) > 0.7 * float((s | t).sum()):
+                        who = i
+            if who is None:
                 clicked.append((None, m, f))
+                left += [[*pos[0], 1, f]] + [[*p, 0, f] for p in neg]
+                num = len(mine) + len(clicked) - 1
+            else:
+                num = mine.index(who)
+            (only if fresh == 1 else also if fresh == 2 else []).append(num)
         shown = [objs[i] for i in mine] + clicked
         rest = [i for i in range(len(objs)) if i not in mine]
         objs = shown + [objs[i] for i in rest]
-        chosen = [i for i in range(len(shown)) if not wanted or i + 1 in wanted]
+        chosen = [i for i in range(len(shown)) if i + 1 in wanted or i in only or i in also or not (wanted or only)]
         if cast is not None:
             extra = {}
             for c in clicked:
@@ -996,6 +1047,7 @@ class RotoPick:
                 extra[len(extra)] = _SEEN["clicks"][k]
             where = [(cast, order[i]) for i in mine] + [(e, 0) for e in extra.values()] + [(cast, order[i]) for i in rest]
         ui = self._preview(images, shown, chosen, at, where[:len(shown)] if cast is not None else None)
+        ui["clicks"] = left                      # the clicks that are numbers of their own now; the others are in `chosen`
         ui["cuts"] = cuts = find_cuts(images) if not surface else []
         if cuts:
             print("[RotoPick] WARNING: this clip has a cut at frame %s. After a cut a number can land on somebody else: use one "
@@ -1042,15 +1094,17 @@ class RotoPick:
 
     @staticmethod
     def _clicked(text, at=0):
-        """one object per positive click; negative clicks belong to the positive one before them"""
+        """one object per positive click: ([(x, y)], [negative points], frame, fresh, exact). Negative clicks belong to the
+        positive one before them"""
         try:
             pts = json.loads(text) if (text or "").strip() else []
         except ValueError:
             return []
         out = []
-        for x, y, on, *f in pts:
+        for x, y, on, *more in pts:
+            f, fresh, exact = (more + [at, 0, 0][len(more):])[:3]
             if on:
-                out.append(([(x, y)], [], int(f[0]) if f else at))
+                out.append(([(x, y)], [], int(f), int(fresh), bool(exact)))
             elif out:
                 out[-1][1].append((x, y))
         return out
@@ -1071,29 +1125,54 @@ class RotoPick:
         return WHOLE
 
     @staticmethod
-    def _preview(images, items, chosen, at, where=None, most=24):
-        """frames of the clip with a map of object numbers each; the browser colours them, so clicking and scrubbing need
-        no new run. items: [(term, mask, frame)]; where: [(cast, index)] of each, None = only the pick frame is known"""
+    def _preview(images, items, chosen, at, where=None):
+        """every frame of the clip, with a map of object numbers each; the browser colours them, so clicking and scrubbing
+        need no new run. items: [(term, mask, frame)]; where: [(cast, index)] of each, None = only the pick frame is known"""
+        from concurrent.futures import ThreadPoolExecutor
         from PIL import Image
-        n, h, w = images.shape[:3]
-        k = min(1.0, 960 / max(h, w))
-        size = (max(1, round(w * k)), max(1, round(h * k)))
-        frames = [at] if where is None else sorted({at} | {a for _, _, a in items} | set(range(0, n, max(1, -(-n // most)))) | {n - 1})
-        views = []
-        for f in frames:
-            img = (images[f, ..., :3].clamp(0, 1).cpu().numpy() * 255 + 0.5).astype(np.uint8)
-            ms = []
+        files, size = _frame_files(images)
+        n = len(files)
+        at, items = min(at, n - 1), [(t, m, min(a, n - 1)) for t, m, a in items]
+        tracks = [where[i][0].one(where[i][1]).numpy() if where is not None else None for i in range(len(items))]
+
+        def one(f):
+            ms = {}
             for i, (_, m, a) in enumerate(items):
-                m = m.numpy() if a == f else np.zeros((1, 1), bool) if where is None else where[i][0].one(where[i][1], slice(f, f + 1))[0].numpy()
-                ms.append(np.asarray(Image.fromarray(m).resize(size, Image.NEAREST)))
+                m = m.numpy() if a == f else tracks[i][f] if tracks[i] is not None else None
+                if m is not None and m.any():
+                    ms[i] = np.asarray(Image.fromarray(m).resize(size, Image.NEAREST))
+            if not ms:
+                return None
             ids = np.zeros((size[1], size[0]), np.uint8)
-            for i in sorted(range(len(ms)), key=lambda i: -ms[i].sum())[:250]:      # small things on top
+            for i in sorted(ms, key=lambda i: -ms[i].sum())[:250]:      # small things on top
                 ids[ms[i]] = i + 1
-            views.append({"at": f, "frame": _save_temp(np.asarray(Image.fromarray(img).resize(size, Image.LANCZOS)), "frame"),
-                          "ids": _save_temp(ids, "ids")})
-        first = [int(where[i][0].seen(where[i][1]).argmax()) if where is not None else a for i, (_, _, a) in enumerate(items)]
-        return {"views": views, "names": [t or "clicked" for t, _, _ in items], "first": first,
+            return _save_temp(ids, "ids")
+        with ThreadPoolExecutor(6) as pool:
+            maps = list(pool.map(one, range(n)))
+        first = [int(t.any((1, 2)).argmax()) if t is not None else a for t, (_, _, a) in zip(tracks, items)]
+        best = [int(t.sum((1, 2)).argmax()) if t is not None else a for t, (_, _, a) in zip(tracks, items)]
+        return {"views": [{"at": f, "frame": files[f], "ids": maps[f]} for f in range(n)], "size": list(size),
+                "names": [t or "clicked" for t, _, _ in items], "first": first, "best": best,
                 "chosen": [i + 1 for i in chosen], "at": at, "total": n}
+
+
+class RotoPickFrames:
+    """what the "Load video" button of Roto Pick runs in its place: the pictures for the slider, without SAM"""
+    CATEGORY = "image/roto"
+    FUNCTION = "frames"
+    OUTPUT_NODE = True
+    RETURN_TYPES = ()
+    DEPRECATED = True           # not for placing by hand: keeps it out of the node menu
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"images": ("IMAGE",)}}
+
+    def frames(self, images):
+        files, size = _frame_files(images)
+        return {"ui": {"rotopick": [{"views": [{"at": f, "frame": x, "ids": None} for f, x in enumerate(files)], "size": list(size),
+                                     "names": [], "first": [], "best": [], "chosen": [], "at": 0, "total": len(files),
+                                     "cuts": find_cuts(images), "clicks": None, "frames": True}]}}
 
 
 class RotoFinish:
@@ -1177,5 +1256,6 @@ class RotoFinish:
 
 clean_edges_fn = clean_edges      # the node's switch has the same name as the function
 
-NODE_CLASS_MAPPINGS = {"RotoPick": RotoPick, "RotoFinish": RotoFinish}
-NODE_DISPLAY_NAME_MAPPINGS = {"RotoPick": "Roto Pick (SAM 3.1)", "RotoFinish": "Roto Finish (RGBA)"}
+NODE_CLASS_MAPPINGS = {"RotoPick": RotoPick, "RotoFinish": RotoFinish, "RotoPickFrames": RotoPickFrames}
+NODE_DISPLAY_NAME_MAPPINGS = {"RotoPick": "Roto Pick (SAM 3.1)", "RotoFinish": "Roto Finish (RGBA)",
+                              "RotoPickFrames": "Roto Pick frames (used by its Load video button)"}
