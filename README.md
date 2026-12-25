@@ -74,6 +74,39 @@ A **preview-only** review player for checking roto work, based on [ComfyUI-KM-Vi
 - **History**: every shot reviewed in this ComfyUI session as a grid of thumbnails with a count (scrolls when full); click one to review it again. Only if the drive gets low (under 10 GB free) are the oldest dropped. ComfyUI empties the temp folder on restart, so the strip starts fresh then.
 - **⤓ Alpha matte**: downloads the shot's matte (white = subject on black, mp4) at **full resolution**, made from lossless full-size alpha frames, whatever the preview settings. Saved by your browser; nothing goes to ComfyUI's output folder. The background colour is only for viewing in the player.
 
+### Roto Pick (SAM 3.1)  — `image/roto`
+LTX alpha-gen rotos whatever it reads as the main subject. With this node **you** choose: one person out of a group, only the hair, a tattoo, the sky. SAM 3.1 finds and follows the pick; LTX is shown the real picture with everything else that could be rotoed painted away, and draws the soft edges.
+
+**Pick a person on any frame**
+1. Press **🎞 Load video**: every frame of the shot, without running SAM.
+2. Move frame by frame: slider, **◀ ▶** or the arrow keys (Shift = 10 frames).
+3. **Click the person**, also somebody who only comes in halfway. Click more people if you want more; click a mark again to take it back.
+4. Press **Run**. They are followed from that frame **back to the start and on to the end**.
+
+**Or let it find everything first**: type what to look for in `find` (`person`, `hair`, `face, necklace`, `tattoo`, `red car`, `sky`, `floor`) and press **🔍 Find**. Everything found in the whole clip gets a number and a colour. Click to pick or leave out; nothing clicked = everything found. Shift-click = only the exact thing under the mouse (a hat, not the whole person). Alt-click = "not this bit".
+
+`manual_pick` off = the clip passes through untouched: automatic roto, as before.
+
+**Connecting it** (in an LTX alpha-gen workflow)
+- `images`: the clip as LTX would get it (after padding). `sam_model` and `sam_clip`: *Load Checkpoint* with a SAM 3.1 checkpoint.
+- `ltx_sees` goes where the clip went into LTX. `roto_pick` goes to Roto Finish. `pick_mask` is SAM's own hard mask, if you need it.
+
+**Needs** a ComfyUI version with the built-in SAM 3 nodes (tested on 0.49.3) and a SAM 3.1 checkpoint (tested with `sam3.1_multiplex_fp16.safetensors`). The other nodes of this pack work without them.
+
+**Limits**
+- One shot per clip. After a cut a person can get lost or mixed up; the node warns when it sees a cut.
+- In a batch the same words, numbers and clicks are used for every shot.
+- Skies are not always complete, and clothes behind confetti or heavy clutter can fail.
+- Finding and following takes time on top of the LTX render.
+
+### Roto Finish (RGBA)  — `image/roto`
+Turns LTX's matte into the final RGBA frames for the TGA saver and Roto Review. Connect the original clip, LTX's decoded matte (cropped back to the original size) and Roto Pick's `roto_pick`.
+
+- Keeps only what you picked. Without `roto_pick`, or with the pick switched off, it uses LTX's matte as it is.
+- `clean_edges`: soft edges get the subject's own colour instead of the old background's (no halo), and gaps between loose curls are opened.
+- `solid_above` / `clear_below`: matte values near white / black become fully solid / clear.
+- `fill_missing`: where LTX left a picked thing empty (thin poles, flat patches), SAM's shape is used.
+
 ## Install
 
 **Comfy Registry / ComfyUI-Manager** (once published): search for `RotoTools` in ComfyUI-Manager, or run `comfy node install rototools`.
