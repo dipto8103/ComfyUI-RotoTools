@@ -110,6 +110,17 @@ def test_people_are_settled_one_by_one(rp):
     assert torch.equal(alone[0], tr[:, 0]) and not alone[1].any()
 
 
+def test_crumbs_go_to_the_side_they_lie_in(rp):
+    h = w = 400
+    me, friend = disc(h, w, 130, 200, 90), disc(h, w, 310, 200, 60)
+    crumb, dot, far = disc(h, w, 130, 200, 3), disc(h, w, 310, 200, 3), disc(h, w, 20, 20, 3)
+    p, q = (torch.from_numpy(x[None].copy()) for x in ((me & ~crumb) | dot | far, (friend & ~dot) | crumb))
+    a, b = (x[0].numpy() for x in rp.swap_specks(p, q))
+    assert a[crumb].all() and not b[crumb].any() and b[dot].all() and not a[dot].any()
+    assert a[far].all() and (a | b).sum() == (p | q).sum() and not (a & b).any()
+    assert p[0].numpy()[dot].all()                                     # the input is left alone
+
+
 def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):
     a, b, c = (torch.from_numpy(disc(60, 120, x, 30, 14)) for x in (20, 60, 100))
     shifted = torch.from_numpy(disc(60, 120, 63, 31, 14))
@@ -117,6 +128,39 @@ def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):
     assert rp.match(torch.stack([a]), torch.zeros((0, 60, 120), dtype=torch.bool)) == {}
     clip = torch.stack([a, a, b, a, a])
     assert all(torch.equal(f, a) for f in rp.steady(clip))
+
+
+def test_a_fast_hand_is_not_voted_away(rp):
+    hair, hand = torch.from_numpy(disc(60, 120, 60, 30, 26)), torch.from_numpy(disc(60, 120, 60, 30, 10))
+    clip = torch.stack([hair, hair & ~hand, hair])                     # the hand covers the hair on one frame only
+    still = torch.full((3, 60, 120, 3), 0.3)
+    moving = still.clone()
+    moving[1][hand] = 0.8
+    assert torch.equal(rp.steady(clip, still)[1], hair)                # nothing moved: a mistake, repaired
+    a = rp.steady(clip, moving)[1]
+    assert not a[torch.from_numpy(disc(60, 120, 60, 30, 9))].any() and torch.equal(clip[1], hair & ~hand)
+
+
+def test_gaps_between_curls_are_opened_and_clean_edges_stay(rp):
+    h, w = 200, 300
+    wall, hair = torch.tensor([0.93, 0.85, 0.7]), torch.tensor([0.25, 0.13, 0.08])
+    true = torch.zeros(h, w)
+    true[:, :120] = 1
+    for y in range(4, h, 12):
+        true[y:y + 4, 120:170] = 1                                     # strands with the wall between them
+    rgb = (true[..., None] * hair + (1 - true[..., None]) * wall)[None]
+    ltx = true.clone()
+    ltx[:, 120:170] = torch.where(true[:, 120:170] > 0, 1.0, 0.8)      # LTX calls the gaps nearly solid
+    a = rp.open_gaps(rgb, ltx[None])[0]
+    gap = (true == 0) & (ltx > 0)
+    assert a[gap].mean() < 0.1 and a[true > 0].min() > 0.95 and bool((a <= ltx + 1e-6).all())
+    # a dark jacket with a white shirt at its edge, before a white wall, cut cleanly: nothing may be cut open
+    ltx = torch.zeros(h, w)
+    ltx[:, :150] = 1
+    ltx[:, 150] = 0.5
+    rgb = wall.expand(h, w, 3).clone()
+    rgb[:, :140] = hair
+    assert torch.allclose(rp.open_gaps(rgb[None], ltx[None])[0], ltx, atol=0.02)
 
 
 def test_kind_is_guessed(rp):

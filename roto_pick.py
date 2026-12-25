@@ -225,7 +225,30 @@ def settle_people(tr, mine, rest):
             p1[idx] = give_back_strays(a, b)[0]
     big = lambda m: F.interpolate(torch.from_numpy(m)[:, None].float(), size=tr.shape[-2:], mode="nearest")[:, 0] > 0
     pick = (pick & ~big(p0 & ~p1)) | big(p1 & ~p0)
-    return pick, hide & ~pick
+    return swap_specks(pick, hide & ~pick)
+
+
+def swap_specks(pick, hide, share=0.0004):
+    """where two people cross, SAM leaves crumbs of one inside the other. A crumb (smaller than `share` of the picture)
+    that touches the other side goes to the other side. (B,h,w) bool cpu"""
+    from scipy import ndimage as nd
+    least, eight = share * pick.shape[-1] * pick.shape[-2], np.ones((3, 3))
+    pick, hide = pick.clone(), hide.clone()
+    for t in range(len(pick)):
+        p, q = pick[t].numpy(), hide[t].numpy()                        # views: changed in place
+        if not (p.any() and q.any()):
+            continue
+        for a, b in ((q, p), (p, q)):
+            lab, c = nd.label(a, structure=eight)
+            if c < 2:
+                continue
+            size = np.bincount(lab.ravel())
+            size[0] = 0
+            near = np.unique(lab[nd.binary_dilation(b, structure=eight, iterations=2)])
+            move = np.isin(lab, near[(near > 0) & (size[near] < least)])
+            a[move] = False
+            b[move] = True
+    return pick, hide
 
 
 def match(tracks, finds, least=0.5):
@@ -322,7 +345,7 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
         for s in _batches(n):
             pick.append(full(a[s]))
             hide.append(full(b[s]))
-        return steady(torch.cat(pick)), steady(torch.cat(hide))
+        return steady(torch.cat(pick), images), steady(torch.cat(hide), images)
     who = [i for t in mixed for i in by_term[t]]
     tr = track(model, images, [objs[i][1] for i in who], at)[0] if who else None
     size = tr.shape[-1] if tr is not None else 288
@@ -369,7 +392,7 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
                     hide[k] |= outline([b])
         if k == at:
             first = dict(last)
-    return steady(pick), steady(hide)
+    return steady(pick, images), steady(hide, images)
 
 
 def drop_specks(m, share=0.004):
@@ -392,12 +415,20 @@ def drop_specks(m, share=0.004):
     return out
 
 
-def steady(m):
-    """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours"""
+def steady(m, images=None, still=0.05):
+    """a pixel that is on or off for a single frame only is a mistake of that frame: vote with both neighbours. But only
+    where the picture itself did not change: a hand that moves fast across the hair is there for one frame, too."""
     if len(m) < 3:
         return m
-    v = m[:-2].to(torch.uint8) + m[1:-1].to(torch.uint8) + m[2:].to(torch.uint8)
-    return torch.cat([m[:1], v >= 2, m[-1:]], 0)
+    out = m.clone()
+    for t in range(1, len(m) - 1):
+        odd = (m[t - 1] == m[t + 1]) & (m[t] != m[t - 1])
+        if images is not None and bool(odd.any()):
+            x = images[t - 1:t + 2, ..., :3].float()
+            moved = torch.stack([(x[1] - x[0]).abs().amax(-1), (x[1] - x[2]).abs().amax(-1)]).amax(0)
+            odd &= F.avg_pool2d(moved[None, None], 5, 1, 2, count_include_pad=False)[0, 0] < still
+        out[t] ^= odd
+    return out
 
 
 def settle_overlaps(pick, rival):
@@ -495,6 +526,35 @@ def belongs(pick, hide, reach, soft=1.0):
     return blur(w, soft)
 
 
+def spread(src, mask, sizes=(1.5, 3, 6, 12, 24)):
+    """carry the colours inside mask (B,1,H,W) outwards: the nearest first, wider only where nothing was found yet"""
+    est, got = torch.zeros_like(src), torch.zeros_like(mask)
+    for s in sizes:
+        w = blur(mask, s)
+        take = (w > 0.02).float() * (1 - got)
+        est = est + blur(src * mask, s) / w.clamp_min(1e-5) * take
+        got = got + take
+    return est, got
+
+
+def open_gaps(rgb, alpha, px=1.0):
+    """Between loose curls LTX often calls the wall solid. There the picture knows better: a pixel that has the colour of
+    the background and not that of the hair is a gap. Only in strands (many half clear pixels around), only where hair
+    and background differ clearly, and it never adds anything. rgb (B,H,W,3), alpha (B,H,W)."""
+    x, a = rgb.movedim(-1, 1), alpha[:, None]
+    deep = (grow(alpha >= 0.97, -round(12 * px)) > 0)[:, None].float()
+    wide = [s * px for s in (1.5, 3, 6, 12, 24, 48, 96)]
+    own, has = spread(x, deep, wide)
+    behind, seen = spread(x, (a <= 0.02).float(), wide)
+    d = own - behind
+    far = d.square().sum(1, keepdim=True)
+    cover = ((x - behind) * d).sum(1, keepdim=True) / far.clamp_min(1e-4)
+    cover = ((cover - 0.05) / 0.5).clamp(0, 1)
+    strands = blur(((a > 0.03) & (a < 0.97)).float(), 6 * px)
+    trust = ((strands - 0.18) / 0.14).clamp(0, 1) * ((far.sqrt() - 0.25) / 0.2).clamp(0, 1) * has * seen
+    return (a * (1 - trust) + torch.minimum(a, cover) * trust)[:, 0]
+
+
 def clean_edges(rgb, alpha, solid=0.97, keep_light=0.18):
     """Soft edges still hold the colour of the old background (the halo). Give them the subject's own colour, taken
     from the solid part next to them; mostly solid pixels are unmixed from the background instead, so strands keep
@@ -504,14 +564,6 @@ def clean_edges(rgb, alpha, solid=0.97, keep_light=0.18):
     core = -F.max_pool2d(-(a >= solid).float(), 3, 1, 1)
     back = (a <= 0.02).float()
 
-    def spread(src, mask):
-        est, got = torch.zeros_like(x), torch.zeros_like(a)
-        for s in (1.5, 3, 6, 12, 24):          # nearest colours first, wider only where nothing was found yet
-            w = blur(mask, s)
-            take = (w > 0.02).float() * (1 - got)
-            est = est + blur(src * mask, s) / w.clamp_min(1e-5) * take
-            got = got + take
-        return est, got
     own, has = spread(x, core)
     behind, _ = spread(x, back)
     own = torch.where(has > 0, own, x)
@@ -730,8 +782,9 @@ class RotoFinish:
             "required": {
                 "original": ("IMAGE", {"tooltip": "The original clip, original size and length."}),
                 "ltx_matte": ("IMAGE", {"tooltip": "LTX's decoded matte, cropped back to the original size."}),
-                "clean_edges": ("BOOLEAN", {"default": True, "tooltip": "Give soft edges the subject's own colour instead of "
-                                                                        "the old background's. The alpha does not change."}),
+                "clean_edges": ("BOOLEAN", {"default": True, "tooltip": "No halo: soft edges get the subject's own colour "
+                                                                        "instead of the old background's, and gaps "
+                                                                        "between loose curls are opened."}),
                 "solid_above": ("FLOAT", {"default": 0.96, "min": 0.5, "max": 1.0, "step": 0.01,
                                           "tooltip": "Matte values above this become fully solid."}),
                 "clear_below": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 0.5, "step": 0.01,
@@ -766,6 +819,8 @@ class RotoFinish:
                     if fill_missing:
                         a = fill_missed(a, p, rgb, px)
             if clean_edges:
+                if not (roto_pick and roto_pick["kind"] == SURFACE):
+                    a = open_gaps(rgb, a, min(h, w) / 540)
                 rgb = clean_edges_fn(rgb, a)
             rgba.append(torch.cat([rgb, a[..., None]], -1).cpu())
             alphas.append(a.cpu())
