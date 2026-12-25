@@ -89,6 +89,18 @@ def test_a_hand_claimed_by_both_goes_to_the_one_it_does_not_lie_on(rp):
     assert p[0][hand].all() and not q[0][hand].any()
 
 
+def test_owners_work_the_same_at_full_size(rp):
+    h, w = 720, 1200
+    me, hand = disc(h, w, 360, 360, 270), disc(h, w, 420, 360, 60)
+    other = disc(h, w, 960, 360, 180)
+    other[330:390, 470:840] = True
+    p, q = rp.RotoPick._owners(torch.from_numpy(me[None]), torch.from_numpy((other | hand)[None]))
+    p, q = p[0].numpy(), q[0].numpy()
+    assert not (p & q).any() and q[hand].mean() > 0.97 and p[me & ~hand & ~other].mean() > 0.99 and q[other & ~me].all()
+    alone = torch.from_numpy(me[None])
+    assert torch.equal(rp.RotoPick._owners(alone, torch.zeros_like(alone))[0], alone)
+
+
 def test_tracks_are_paired_with_finds_and_single_frame_mistakes_vanish(rp):
     a, b, c = (torch.from_numpy(disc(60, 120, x, 30, 14)) for x in (20, 60, 100))
     shifted = torch.from_numpy(disc(60, 120, 63, 31, 14))
