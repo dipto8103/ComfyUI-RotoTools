@@ -51,6 +51,12 @@ def blur(x, sigma):
         return x
     flat = x.ndim == 3
     x = x[:, None] if flat else x
+    f = min(int(sigma // 4), x.shape[-1] // 16, x.shape[-2] // 16)
+    if f > 1:                           # a wide blur looks the same made on a small picture, and is many times faster
+        h, w = x.shape[-2:]
+        y = F.avg_pool2d(F.pad(x, (0, -w % f, 0, -h % f), mode="replicate"), f)
+        x = F.interpolate(blur(y, sigma / f), scale_factor=f, mode="bilinear", align_corners=False)[..., :h, :w]
+        return x[:, 0] if flat else x
     r = max(1, int(math.ceil(3 * sigma)))
     r = min(r, x.shape[-1] - 1, x.shape[-2] - 1)
     t = torch.arange(-r, r + 1, device=x.device, dtype=x.dtype)
