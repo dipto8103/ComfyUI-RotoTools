@@ -107,6 +107,19 @@ Turns LTX's matte into the final RGBA frames for the TGA saver and Roto Review. 
 - `solid_above` / `clear_below`: matte values near white / black become fully solid / clear.
 - `fill_missing`: where LTX left a picked thing empty (thin poles, flat patches), SAM's shape is used.
 
+### Split Long Shot / Join Long Shot  — `image/roto`
+Long shots in one Run. LTX gets slow and runs out of memory on long clips, so Split cuts a shot of more than `max_frames` (149) frames into even parts, everything between the two nodes runs once per part, one after the other, and Join blends the mattes into one. 400 frames = 3 parts of at most 145 frames, one zip with 400 frames. Shorter shots go through untouched.
+
+**Connecting it** (in an LTX alpha-gen workflow)
+- Split: `images` = the clip for LTX (`ltx_sees` of Roto Pick, or the padded clip), `frames` = the real number of frames, before padding.
+- `part` goes where the clip went into LTX. `part_frames` goes to the node that cuts LTX's extra frames off after decoding. `parts` goes to Join.
+- Join: `images` = LTX's matte, cropped back to the original size. Its output goes to Roto Finish.
+
+**Good to know**
+- `overlap`: neighbouring parts share this many frames (plus one); the matte is blended there, so the edge does not jump.
+- With Roto Pick, the person is followed through the whole shot before it is cut, so every part rotos the same person. With the pick switched off, LTX decides for each part on its own and may decide differently.
+- A shot three times as long takes about three times as long. The whole shot is still in memory while it runs.
+
 ## Install
 
 **Comfy Registry / ComfyUI-Manager** (once published): search for `RotoTools` in ComfyUI-Manager, or run `comfy node install rototools`.

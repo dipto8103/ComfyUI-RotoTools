@@ -224,7 +224,10 @@ def track(model, images, masks, at):
         return torch.stack([(blur(unpack_masks(f.to(dev)).float(), 1.2) > 0.5)[:k].cpu() for f in packed])
     out = run(images[at:])
     if at > 0:
-        out = torch.cat([run(images[:at + 1].flip(0)).flip(0)[:at], out], 0)
+        back = room(at + 1, *images.shape[1:])                     # the same frames, last one first
+        for f in range(at + 1):
+            back[f] = images[at - f]
+        out = torch.cat([run(back).flip(0)[:at], out], 0)
     return out
 
 
@@ -712,6 +715,41 @@ def _device():
         return torch.device("cpu")
 
 
+def _free_memory():
+    """bytes that can still be used: RAM, and on Windows also what it may still promise to programs (the commit limit)"""
+    import psutil
+    free = psutil.virtual_memory().available
+    if os.name == "nt":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in (
+                "ram", "free_ram", "commit", "free_commit", "virtual", "free_virtual", "extended")]
+        s = Status(size=ctypes.sizeof(Status))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+            free = min(free, s.free_commit)
+    return free
+
+
+def room(*shape, spare=8 << 30):
+    """an empty float tensor for a whole clip. When a long shot would fill the memory (less than `spare` bytes left), it lies
+    in a file in ComfyUI's temp folder instead, which disappears by itself with the tensor"""
+    need = 4 * math.prod(shape)
+    if need > 1 << 30:
+        try:
+            import shutil
+            import tempfile
+            folder = folder_paths.get_temp_directory()
+            if _free_memory() < need + spare:
+                os.makedirs(folder, exist_ok=True)
+                if shutil.disk_usage(folder).free > need + spare:
+                    with tempfile.TemporaryFile(dir=folder) as f:
+                        return torch.from_numpy(np.memmap(f, np.float32, "w+", shape=shape))
+        except Exception as e:
+            print("[RotoTools] no temp file for a long shot, using memory:", e)
+    return torch.empty(shape)
+
+
 def _batches(n, size=8):
     return [slice(i, min(i + size, n)) for i in range(0, n, size)]
 
@@ -719,16 +757,16 @@ def _batches(n, size=8):
 def build_view(images, pick, hide, margin):
     """the clip with everything in `hide` painted away (grown by margin px), never over the pick"""
     dev = _device()
-    out = []
+    if not bool(hide.any()):
+        return images[..., :3]
+    out = room(*images.shape[:3], 3)
     for s in _batches(images.shape[0]):
         x = images[s][..., :3].to(dev).float()
         p, q = pick[s].to(dev), hide[s].to(dev)
-        if not bool(q.any()):
-            out.append(x.cpu())
-            continue
-        hole = (grow(q, margin) > 0) & ~(grow(p, 1) > 0)
-        out.append(paint_away(x, hole).cpu())
-    return torch.cat(out, 0)
+        if bool(q.any()):
+            x = paint_away(x, (grow(q, margin) > 0) & ~(grow(p, 1) > 0))
+        out[s] = x.cpu()
+    return out
 
 
 # ---------------------------------------------------------------- the final matte
@@ -1111,7 +1149,7 @@ class RotoPick:
             find, len(shown), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, t3 - t2, time.time() - t3))
         ui["kind"] = kind
         return {"ui": {"rotopick": [ui]},
-                "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, pick.float())}
+                "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, room(n, h, w).copy_(pick))}
 
     @staticmethod
     def _clicked(text, at=0):
@@ -1234,7 +1272,7 @@ class RotoFinish:
                              "LTX needs width and height in steps of 32 and 8n+1 frames: pad the clip before LTX and "
                              "crop the matte back (the workflow's Prepare and Decode groups do that)." % (
                 ltx_matte.shape[2], ltx_matte.shape[1], ltx_matte.shape[0], w, h, n))
-        rgba, alphas = [], []
+        rgba = room(n, h, w, 4)
         for s in _batches(n, 4):
             rgb = original[s][..., :3].to(dev).float()
             a = ltx_matte[s][..., 0].to(dev).float()
@@ -1255,9 +1293,8 @@ class RotoFinish:
                     a = open_gaps(rgb, a, min(h, w) / 540, q if roto_pick else None,
                                   bool(roto_pick) and roto_pick.get("loose", False))
                 rgb = clean_edges_fn(rgb, a)
-            rgba.append(torch.cat([rgb, a[..., None]], -1).cpu())
-            alphas.append(a.cpu())
-        return (torch.cat(rgba, 0), torch.cat(alphas, 0))
+            rgba[s] = torch.cat([rgb, a[..., None]], -1).cpu()
+        return (rgba, rgba[..., 3])
 
     @staticmethod
     def _surface(rgb, pick, foreground, px):

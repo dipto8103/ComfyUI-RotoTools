@@ -3,6 +3,14 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
+## [0.6.0] - Unreleased
+### Added
+- **Split Long Shot** and **Join Long Shot** (`image/roto`): a shot of more than 149 frames is cut into even parts that overlap by 9 frames, LTX rotos them one after the other in the same Run, and the mattes are blended back into one of the original length: one TGA zip, one review entry. Shorter shots go through untouched. Pick a person once: the pick counts for the whole shot.
+### Changed
+- **Roto Pick** / **Roto Finish**: need less memory (no second copy of the finished clip), and when a long shot would fill the memory, big clips lie in a file in ComfyUI's temp folder, which disappears by itself.
+### Fixed
+- **Load Video Batch (Folders)**: when ComfyUI runs low on memory it may run the node a second time in the same Run; it then gives the same video again, and that no longer counts as a second try.
+
 ## [0.5.0] - 2026-12-25
 ### Added
 - **Roto Pick (SAM 3.1)** (`image/roto`): choose who or what gets rotoed, instead of whatever LTX alpha-gen takes for the main subject. **🎞 Load video** shows every frame; move frame by frame, click a person on any frame and press Run: they are followed from there back to the start and on to the end, and everything else is painted away before LTX sees the clip. **🔍 Find** looks through the whole clip and gives everybody a number and a colour, also people who come in later. Finds things by name too (`hair`, `tattoo`, `red car`, `sky`). A switch turns it off: automatic roto as before. Warns when a clip has a cut.

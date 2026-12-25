@@ -432,5 +432,15 @@ def test_find_button_shows_the_next_shot_without_counting_as_a_try(batch, monkey
     seen |= {batch.LoadVideoBatchFolders().load(**args, prompt=load)["result"][1] for _ in range(5)}
     assert seen == {"shot1"} and not out.exists()            # five looks: same shot, nothing written or claimed
     run = {"1": {"class_type": "RotoPick", "inputs": {"only_find": False}}}
-    names = [batch.LoadVideoBatchFolders().load(**args, prompt=run)["result"][1] for _ in range(3)]
+    names = [batch.LoadVideoBatchFolders().load(**args, prompt=dict(run))["result"][1] for _ in range(3)]
     assert names[:2] == ["shot1", "shot1"] and names[2] != "shot1"       # real runs still count
+
+
+def test_the_same_run_asks_twice_and_gets_the_same_video(batch, monkeypatch, eps, tmp_path):
+    """ComfyUI drops results when memory is low and runs the node again: that is no new try and no next video"""
+    monkeypatch.setattr(batch, "_make_video", lambda p: p)
+    args = dict(batch_folder=str(eps / "x" / "ep93"), index=0, skip_if_zip_exists=True, output_folder=str(tmp_path / "out"),
+                extensions=batch.DEFAULT_EXTS, recursive=True)
+    job = {"1": {"class_type": "SaveImageSequenceTGA", "inputs": {}}}
+    assert {batch.LoadVideoBatchFolders().load(**args, prompt=job, unique_id="7")["result"][1] for _ in range(5)} == {"shot1"}
+    assert batch.LoadVideoBatchFolders().load(**args, prompt=dict(job), unique_id="7")["result"][1] == "shot1"
