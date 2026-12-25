@@ -347,7 +347,11 @@ class LoadVideoBatchFolders:
             return {"ui": {"rototools_index": [k], "rototools_status": [msg]}, "result": (b,) * 7}
 
         if skip_if_zip_exists:
-            k, counts = next_without_zip(groups, items, output_folder, out_of, count=not look)
+            if prompt is not None and _RUN.get("prompt") is prompt and _RUN.get("node") == unique_id and _RUN["index"] < total:
+                k, counts = _RUN["index"], None     # ComfyUI forgot the result (low memory) and asks again: the same video
+            else:
+                k, counts = next_without_zip(groups, items, output_folder, out_of, count=not look)
+                _RUN.update(prompt=prompt, node=unique_id, index=total if k is None else k)
             if k is None:
                 return skip("nothing left to do: all %d videos are done or left out (%s)" % (total, counts["text"]),
                             total)
@@ -380,6 +384,7 @@ class LoadVideoBatchFolders:
 # Each run takes the first video that has no zip yet. A video that was started but still has no zip when the
 # next run comes (that run failed or was cancelled) is tried once more; after a second try it is passed over
 # until ComfyUI restarts or the list is cleared, so one broken video cannot use up the whole queue.
+_RUN = {}             # the video given out in the run that is going on
 _STARTS = {}          # normcase'd path -> times this video was started in this session
 _SKIP_LOGGED = set()  # broken videos already reported in the log
 
