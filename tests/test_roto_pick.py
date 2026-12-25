@@ -27,6 +27,8 @@ def test_words_and_numbers(rp):
     assert rp.parse_numbers("1, 3-5") == {1, 3, 4, 5} and rp.parse_numbers("2 4") == {2, 4}
     assert rp.parse_numbers("") == set() and rp.parse_numbers("x") == set()
     assert rp._is_surface(["sky"]) and rp._is_surface(["wet floor", "sky"])
+    assert rp._is_surface(["brick walls"]) and rp._is_surface(["the floor of the hall"]) and rp._is_surface(["wall behind her"])
+    assert not any(rp._is_surface([t]) for t in ("water bottle", "wall clock", "road sign", "beach ball"))
     assert not rp._is_surface(["person"]) and not rp._is_surface(["sky", "person"]) and not rp._is_surface([])
     assert rp.RotoPick._clicked('[[0.1,0.2,1],[0.3,0.3,0],[0.5,0.5,1]]') == [([(0.1, 0.2)], [(0.3, 0.3)], 0, 0, False), ([(0.5, 0.5)], [], 0, 0, False)]
     assert rp.RotoPick._clicked("not json") == [] and rp.RotoPick._clicked("") == []
@@ -312,8 +314,8 @@ def fake_world(rp, monkeypatch, n=24):
     def look(images):            # which frames of the clip are these? frame k is painted k / 100
         return [round(float(f[0, 0, 0]) * 100) for f in images]
 
-    def search(model, conds, images, confidence, fine=(), size=288):
-        for k in look(images):
+    def search(model, conds, images, confidence, fine=(), size=288, order=None):
+        for k in look(images if order is None else images[order]):
             ms = torch.stack([m[k] for m in (a, b) if bool(m[k].any())])
             yield {t: (lambda ids, ms=ms: ms[ids].any(0), ms, torch.full((len(ms),), 0.9)) for t in conds}
     monkeypatch.setattr(rp, "track", track)
@@ -345,6 +347,29 @@ def test_with_everybody_picked_nobody_who_comes_later_is_left_out(rp, monkeypatc
     img, a, b, calls = fake_world(rp, monkeypatch)
     pick = rp.RotoPick().pick(img, None, None, True, "person", "", 0, "auto", 0.4, 8)["result"][1]["pick"]
     assert float((pick[12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum()) and float((pick & a).sum()) > 0.95 * float(a.sum())
+
+
+def test_searching_for_a_man_hides_who_comes_in_later_but_not_a_rim_of_the_man(rp, monkeypatch):
+    img, a, b, _ = fake_world(rp, monkeypatch)
+    wide = rp.grow(a, 2) > 0                                            # as a "person" he is found a little bigger
+    which = lambda t: {"man": [a], "person": [wide, b], "horse": []}[t]
+
+    def search(model, conds, images, confidence, fine=(), size=288, order=None):
+        for f in images if order is None else images[order]:
+            k, out = round(float(f[0, 0, 0]) * 100), {}
+            for t in conds:
+                ms = [m[k] for m in which(t) if bool(m[k].any())]
+                ms = torch.stack(ms) if ms else torch.zeros((0, 96, 96), dtype=torch.bool)
+                out[t] = (lambda ids, ms=ms: ms[ids].any(0), ms, torch.full((len(ms),), 0.9))
+            yield out
+    monkeypatch.setattr(rp, "search_clip", search)
+    monkeypatch.setattr(rp, "find_objects", lambda model, clip, f, t, c, **k: [
+        m[round(float(f[0, 0, 0, 0]) * 100)] for m in which(t) if bool(m[round(float(f[0, 0, 0, 0]) * 100)].any())])
+    for at in (0, 15):                                                   # B is not there yet / is there on the pick frame
+        out = rp.RotoPick().pick(img, None, None, True, "man", "", at, "auto", 0.4, 8, also_hide="horse")["result"][1]
+        assert float((out["pick"] & a).sum()) > 0.95 * float(a.sum()) and not bool((out["pick"] & b).any())
+        assert float((out["hide"][12:] & b[12:]).sum()) > 0.95 * float(b[12:].sum())
+        assert not bool((out["hide"] & wide).any())
 
 
 def test_a_cut_is_noticed_and_a_fast_pan_is_not(rp):

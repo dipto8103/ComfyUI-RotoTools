@@ -91,7 +91,7 @@ LTX alpha-gen rotos whatever it reads as the main subject. With this node **you*
 - `images`: the clip as LTX would get it (after padding). `sam_model` and `sam_clip`: *Load Checkpoint* with a SAM 3.1 checkpoint.
 - `ltx_sees` goes where the clip went into LTX. `roto_pick` goes to Roto Finish. `pick_mask` is SAM's own hard mask, if you need it.
 
-**Needs** a ComfyUI version with the built-in SAM 3 nodes (tested on 0.49.3) and a SAM 3.1 checkpoint (tested with `sam3.1_multiplex_fp16.safetensors`). The other nodes of this pack work without them.
+**Needs** ComfyUI 0.20 or newer (it has the SAM 3 nodes built in; tested on 0.49.3) and a SAM 3.1 checkpoint (tested with `sam3.1_multiplex_fp16.safetensors`). The other nodes of this pack work without them.
 
 **Limits**
 - One shot per clip. After a cut a person can get lost or mixed up; the node warns when it sees a cut.

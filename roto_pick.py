@@ -440,8 +440,8 @@ def match(tracks, finds, least=0.5):
         iou[i], iou[:, j] = -1, -1
 
 
-def search_clip(model, conds, images, confidence, fine=(), size=288):
-    """look for every term on every frame, reading each frame only once (the reading is the slow part).
+def search_clip(model, conds, images, confidence, fine=(), size=288, order=None):
+    """look for every term on every frame (in this order), reading each frame only once (the reading is the slow part).
     yields {term: (outline([i, ..]) -> (H,W) bool cpu, small masks (n,size,size) bool cpu, scores)}. Finds below `confidence`
     (down to 60 % of it) are returned too: they only count for things already being followed.
     fine: terms whose outlines get a second, close-up look (one more reading, only for the finds that are used)."""
@@ -459,7 +459,8 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
         emb, mask, _ = sam._extract_text_prompts(c, dev, dt)[0]
         words[t] = (resize(emb), mask)
     n, h, w = images.shape[:3]
-    bar = comfy.utils.ProgressBar(n)
+    order = range(n) if order is None else order
+    bar = comfy.utils.ProgressBar(len(order))
 
     def outline(image, logits, boxes, close):
         def get(ids):
@@ -470,7 +471,7 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
                 return (sam._refine_mask(net, image, one.to(dt), box, h, w, dev, dt, 1)[0] > 0.5).cpu()
             return (F.interpolate(one[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0] > 0).cpu()
         return get
-    for f in range(n):
+    for f in order:
         x = comfy.utils.common_upscale(images[f:f + 1, ..., :3].movedim(-1, 1), 1008, 1008, "bilinear", crop="disabled")
         seen = bb.trunk(x.to(dev, dt))
         out = {}
@@ -492,10 +493,10 @@ def search_clip(model, conds, images, confidence, fine=(), size=288):
         yield out
 
 
-def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=True, tr=None):
+def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=True, tr=None, also=()):
     """(B,H,W) bool masks of the picked and of the hidden objects through the whole clip.
     objs: [(term or None, mask on frame `at`, None if it is not there yet)]; tr: their tracks (B,objects,h,w), needed as
-    soon as only some of a kind are picked. What was measured on 5 s clips:
+    soon as only some of a kind are picked; also: words to hide even when nothing called so is known yet. What was measured on 5 s clips:
       * the tracker keeps whole people apart even in a tight hug, where searching for "person" finds one merged blob;
       * on parts (hair) the tracker leaks onto the face within 2 s, while searching for the word on every frame stays
         clean, but does not know whose hair it is.
@@ -516,6 +517,10 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
             pick.append(full(a[s]))
             hide.append(full(b[s]))
         return steady(torch.cat(pick), images), steady(torch.cat(hide), images)
+    for t in also:                               # somebody who is not there on the pick frame, but comes in later
+        if t.lower() not in [str(o).lower() for o in by_term]:
+            by_term[t] = []
+    by_term = dict(sorted(by_term.items(), key=lambda x: not any(i in picked for i in x[1])))         # the picked ones first
     later = {t: [i for i in ids if objs[i][1] is None] for t, ids in by_term.items()} if tr is not None else {}
     size = tr.shape[-1] if tr is not None else 288
     pick, hide = torch.zeros((n, h, w), dtype=torch.bool), torch.zeros((n, h, w), dtype=torch.bool)
@@ -526,15 +531,19 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
     here = {t: [objs[i][1] for i in by_term[t] if objs[i][1] is not None] for t in fine if t in by_term and t not in mixed}
     last, gone = {t: F.interpolate(torch.stack(ms).any(0)[None, None].float(), size=(size, size), mode="area")[0, 0] > 0.4
                   for t, ms in here.items() if ms}, {}
-    for k, found in zip(order, search_clip(model, conds, images[order] if at else images, confidence, fine, size)):
+    for k, found in zip(order, search_clip(model, conds, images, confidence, fine, size, order)):
         if at and k == at - 1:
             last, gone = dict(first), {}
+        got = []                                                   # the finds picked on this frame
         for t, ids in by_term.items():
             outline, small, score = found[t] if t is not None else (None, torch.zeros((0, size, size), dtype=torch.bool), [])
             sure = [i for i in range(len(small)) if float(score[i]) >= confidence]
             if t not in mixed:                                     # all picked or all hidden: no need to know who
-                old = last.get(t)
-                if t not in fine or old is None:
+                old, mine = last.get(t), any(i in picked for i in ids)
+                if not mine:                                       # a picked "man" is found as a "person" too: hiding that
+                    use = [i for i in sure if not got              # one would paint away a thin rim around him
+                           or float((small[i] & torch.stack(got).any(0)).sum()) <= 0.7 * float(small[i].sum())]
+                elif t not in fine or old is None:
                     use = sure
                 else:                                              # a picked part goes on from where it was: a second
                     near = grow(old[None], size // 40)[0] > 0      # "tattoo" showing up elsewhere is a mistake
@@ -545,8 +554,10 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
                     if gone[t] > 12 and sure:                      # really lost (hidden for a while): the best find
                         use = sure[:len(ids)]
                 if use:
-                    (pick if ids[0] in picked else hide)[k] |= outline(use)
+                    (pick if mine else hide)[k] |= outline(use)
                     last[t] = small[use].any(0)
+                    if mine:
+                        got.append(last[t])
                 continue
             mine = tr[k, ids]
             pairs = match(mine, small)
@@ -555,6 +566,8 @@ def follow(model, clip, images, objs, at, picked, confidence, fine=(), whole=Tru
                 paired = [pairs[a] for a in here if a in pairs]
                 if paired:
                     out[k] |= outline(paired)
+                    if side:
+                        got.append(small[paired].any(0))
                 for a in here:
                     if a not in pairs and bool(mine[a].any()):
                         out[k] |= up(mine[a])
@@ -896,7 +909,13 @@ def _clip_key(images, *settings):
 
 
 def _is_surface(terms):
-    return bool(terms) and all(any(w in t.lower().split() for w in SURFACE_WORDS) for t in terms)
+    """is the thing itself a surface? "brick wall" and "floor of the hall" are, "wall clock" and "water bottle" are not"""
+    def one(t):
+        words = t.lower().split()
+        cut = [i for i, w in enumerate(words) if i and w in ("of", "in", "on", "at", "behind", "under", "around", "with", "near")]
+        w = (words[:cut[0]] if cut else words)[-1]
+        return w in SURFACE_WORDS or w.endswith("s") and w[:-1] in SURFACE_WORDS
+    return bool(terms) and all(one(t) for t in terms)
 
 
 class RotoPick:
@@ -1077,7 +1096,7 @@ class RotoPick:
             if unpicked:
                 print("[RotoPick] not picked, but in the clip on other frames: %s" % ", ".join(map(str, unpicked)))
         p, q = follow(sam_model, sam_clip, images, [(t, m if a == at else None) for t, m, a in objs], at, picked, confidence,
-                      fine, kind == WHOLE, tracks)
+                      fine, kind == WHOLE, tracks, [] if kind == SURFACE else ["person"] + split_terms(also_hide))
         del tracks
         t2 = time.time()
         loose = kind == PART and self._has_gaps([shown[i][0] or "" for i in chosen])
