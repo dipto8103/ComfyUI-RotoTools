@@ -154,7 +154,7 @@ class SaveImageSequenceTGA:
             folder = self._target_dir(output_folder, overwrite)
         try:
             for i, img in enumerate(images):
-                arr = np.clip(255.0 * img.cpu().numpy(), 0, 255).astype(np.uint8)
+                arr = np.clip(255.0 * img.cpu().numpy() + 0.5, 0, 255).astype(np.uint8)
                 if arr.shape[-1] == 4:
                     pil = Image.fromarray(arr, "RGBA")
                 else:
@@ -207,7 +207,7 @@ class SaveImageSequenceTGA:
             n_prev = min(preview_frames, total)
             idxs = sorted(set(int(round(k * (total - 1) / max(n_prev - 1, 1))) for k in range(n_prev)))
             for k in idxs:
-                arr = np.clip(255.0 * images[k].cpu().numpy(), 0, 255).astype(np.uint8)
+                arr = np.clip(255.0 * images[k].cpu().numpy() + 0.5, 0, 255).astype(np.uint8)
                 pil = Image.fromarray(arr, "RGBA") if arr.shape[-1] == 4 else Image.fromarray(arr[..., :3], "RGB")
                 # keep the browser preview light: max 1024 px on the long side
                 pil.thumbnail((1024, 1024))

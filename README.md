@@ -81,7 +81,9 @@ LTX alpha-gen rotos whatever it reads as the main subject. With this node **you*
 1. Press **🎞 Load video**: every frame of the shot, without running SAM.
 2. Move frame by frame: slider, **◀ ▶** or the arrow keys (Shift = 10 frames).
 3. **Click the person**, also somebody who only comes in halfway. Click more people if you want more; click a mark again to take it back.
-4. Press **Run**. They are followed from that frame **back to the start and on to the end**.
+4. Press **▶ Go**. They are followed from that frame **back to the start and on to the end**, and the roto starts.
+
+**Wait for Go** (on by default): ComfyUI's own Run finds the people in the video, shows them on the node and stops there. Nothing is rotoed until you press Go. Switch it off for a big batch that uses the same words for every video: Run then rotos straight away.
 
 **Or let it find everything first**: type what to look for in `find` (`person`, `hair`, `face, necklace`, `tattoo`, `red car`, `sky`, `floor`) and press **🔍 Find**. Everything found in the whole clip gets a number and a colour. Click to pick or leave out; nothing clicked = everything found. Shift-click = only the exact thing under the mouse (a hat, not the whole person). Alt-click = "not this bit".
 
@@ -105,6 +107,7 @@ Turns LTX's matte into the final RGBA frames for the TGA saver and Roto Review. 
 - Keeps only what you picked. Without `roto_pick`, or with the pick switched off, it uses LTX's matte as it is.
 - `clean_edges`: soft edges get the subject's own colour instead of the old background's (no halo), and gaps between loose curls are opened.
 - `solid_above` / `clear_below`: matte values near white / black become fully solid / clear.
+- `only_picked`: solid things you did not pick, like a bag in the hands of the person you picked, are cut away. Click the bag in Roto Pick to keep all of it.
 - `fill_missing`: where LTX left a picked thing empty (thin poles, flat patches), SAM's shape is used.
 
 ### Split Long Shot / Join Long Shot  — `image/roto`
@@ -119,7 +122,7 @@ Long shots in one Run. LTX gets slow and runs out of memory on long clips, so Sp
 - `overlap`: neighbouring parts share this many frames (plus one); the matte is blended there, so the edge does not jump.
 - With Roto Pick, the person is followed through the whole shot before it is cut, so every part rotos the same person. With the pick switched off, LTX decides for each part on its own and may decide differently.
 - A shot three times as long takes about three times as long. The whole shot is still in memory while it runs.
-- When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run again with the same settings and it goes on from there.
+- When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run (or Go) again with the same settings and it goes on from there.
 - If Windows runs out of memory, start ComfyUI with `--disable-pinned-memory` and close other big programs.
 
 ## App Mode
@@ -130,7 +133,7 @@ can ask for them in the large middle, as steps. Add this to `extra` in the workf
 "rototools_app": {
   "steps": [
     { "title": "Videos", "node": 133, "widget": "video_batch_preview", "hint": "Drop videos or folders here." },
-    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto.", "hint_off": "Just press Run." },
+    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto, then press Go.", "hint_off": "Just press Run." },
     { "title": "Live",   "node": 110, "widget": "preview",             "hint": "The roto while it is being made." },
     { "title": "Review", "node": 134, "widget": "vr_player",           "hint": "Drag the line to compare." }
   ],

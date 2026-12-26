@@ -3,6 +3,17 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
+## [0.7.0] - 2026-12-26
+### Added
+- **Roto Pick**: **▶ Go** button and **Wait for Go** switch (on by default). A run now stops at Roto Pick, shows who is in the video and waits; LTX starts only when you press Go. Before, Run went straight on with everybody picked while you were still choosing. For big batches with the same words for every video, switch *Wait for Go* off: Run works as before.
+- **Roto Finish**: `only_picked` (on by default) cuts away solid things you did not pick, like a bag in the hands of the person you picked. Click the bag in Roto Pick to keep it.
+### Changed
+- **Roto Pick**: when a run stops at the next video, the numbers and clicks of the video before are cleared.
+- **App Mode view**: goes to Pick by itself when a run waits there. *Run all* is only shown when *Wait for Go* is off or the roto is automatic.
+### Fixed
+- **Roto Finish**: a held thing that was not picked was kept near the person and cut off in a straight line farther away.
+- **Save Image Sequence (TGA, RGBA)**: values were rounded down, so a solid matte could be saved as 254 instead of 255.
+
 ## [0.6.0] - 2026-12-26
 ### Added
 - **Split Long Shot** and **Join Long Shot** (`image/roto`): a shot of more than 149 frames is cut into even parts that overlap by 9 frames, LTX rotos them one after the other in the same Run, and the mattes are blended back into one of the original length: one TGA zip, one review entry. Shorter shots go through untouched. Pick a person once: the pick counts for the whole shot. A run that fails or is stopped goes on after the last finished part when you press Run again.

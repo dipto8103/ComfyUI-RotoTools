@@ -181,7 +181,9 @@ function build(panel, cfg) {
         sw.hidden = s !== picker || !mode;
         auto.classList.toggle("on", !mode?.value);
         mine.classList.toggle("on", !!mode?.value);
-        const n = s?.widget.name === "video_batch_preview" ? todo(s.node).left - run.queue : 0;      // not asked for yet
+        const waits = mode?.value && picker.node.widgets.find((w) => w.name === "wait_for_go")?.value;      // one video at a time
+        const n = s?.widget.name === "video_batch_preview" && !waits ? todo(s.node).left - run.queue : 0;      // not asked for yet
+        if (s?.widget.name === "video_batch_preview" && waits) h += (h ? "\n" : "") + "Run finds the people in the next video and stops at Pick. Nothing is rotoed before you press Go there.";
         const own = picker && mode?.value && picker.node.widgets.some((w) => (w.name === "clicks" || w.name === "keep") && String(w.value || "").trim());
         all.title = own ? "Careful: what you picked in one video is used for all of them. The person with that number can be somebody else there"
             : "Run every video that is not done and not left out, one after the other";
@@ -280,6 +282,7 @@ app.registerExtension({
             const id = rootId(d?.display_node ?? d?.node);
             if (id === String(graph()?.extra?.rototools_app?.readout)) run.text = d.output?.text?.[0] ?? "";
             if (d?.output?.a_frames?.length) goTo("vr_player");
+            if (d?.output?.rotopick?.[0]?.waiting) goTo("roto_pick_view");
         });
         on("kj_preview_override", () => goTo("preview"));
         for (const t of ["execution_success", "execution_error", "execution_interrupted"]) on(t, end);

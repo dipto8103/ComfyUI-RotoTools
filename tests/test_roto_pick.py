@@ -435,3 +435,38 @@ def test_the_same_person_coming_back_keeps_the_number(rp):
     c.add("person", 0, None, first)
     c.join(0, again)
     assert torch.equal(c.one(0), first | again) and c.seen(0).tolist() == [True, True, False, False, True, True]
+
+
+def test_a_run_stops_until_go(rp, monkeypatch):
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    monkeypatch.setattr(rp, "_blocker", lambda: lambda msg: ("stop", msg))
+    node = rp.RotoPick()
+    run = lambda keep="", **k: node.pick(img, None, None, True, "person", keep, 0, "auto", 0.4, 8, **k)
+    out = run(wait_for_go=True)
+    ui = out["ui"]["rotopick"][0]
+    assert ui["waiting"] is True and ui["names"] == ["person", "person"]        # everybody is shown, also who comes in later
+    assert out["result"] == (("stop", None),) * 3                               # and nothing after this node runs
+    out = run("2", wait_for_go=True, go=True)
+    pick = out["result"][1]["pick"]
+    assert "waiting" not in out["ui"]["rotopick"][0] and not bool((pick & a).any()) and bool((pick & b).any())
+    assert isinstance(run(wait_for_go=False)["result"][1], dict) and isinstance(run()["result"][1], dict)      # as before
+    assert "waiting" not in run(wait_for_go=True, only_find=True)["ui"]["rotopick"][0]
+    assert not rp.waits(False, wait_for_go=True)                                # automatic roto never waits
+
+
+def test_a_bag_in_the_hands_is_rotoed_only_when_picked(rp):
+    h, w = 200, 300
+    person, bag = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    person[20:200, 40:110] = True
+    bag[90:160, 110:260] = True                                                 # reaches far past the pick
+    strand = np.zeros((h, w), bool)
+    strand[30:34, 110:140] = True                                               # hair SAM has missed
+    rgb = np.full((h, w, 3), .1, np.float32)
+    rgb[person | strand], rgb[bag] = (.8, .6, .5), (.5, .4, .6)
+    matte = torch.from_numpy(np.repeat((person | bag | strand)[None, ..., None], 3, -1).astype(np.float32))
+    pack = lambda m: {"pick": torch.from_numpy(m)[None], "hide": torch.zeros(1, h, w, dtype=torch.bool), "kind": rp.WHOLE, "px": 1.0}
+    run = lambda m, **k: rp.RotoFinish().finish(torch.from_numpy(rgb)[None], matte, False, 1.0, 0.0, pack(m), **k)[1][0].numpy()
+    al = run(person)
+    assert al[92:158, 114:258].max() < 0.02 and al[person][...].mean() > 0.98 and al[31:33, 112:138].min() > 0.9
+    assert run(person | bag)[bag].mean() > 0.98                                 # clicked: all of it, no bite
+    assert run(person, only_picked=False)[100:150, 115:150].min() > 0.9         # switched off: as before

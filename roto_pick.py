@@ -882,6 +882,20 @@ def follow_picture(mask, rgb, r=5, eps=1e-4):
     return (box(a) * g + box(b))[:, 0].clamp(0, 1)
 
 
+def cut_unpicked(alpha, pick, rgb, px):
+    """LTX mattes a person together with what they hold (a bag, a bundle), also when that was not picked. A solid thing
+    beside the pick goes; what is thin (strands of hair, soft edges, fingers) is LTX's own finer edge of the pick and stays."""
+    near = grow(pick, max(1, round(3 * px))) > 0
+    r = max(2, round(6 * px))
+    core = grow((alpha > 0.6) & ~near, -r) > 0                      # thicker than 2 r
+    if not bool(core.any()):
+        return alpha
+    thing = (grow(core, 2 * r) > 0).float()
+    edge = follow_picture(pick.float(), rgb, r=max(2, round(2.5 * px))) * (grow(pick, max(1, round(px))) > 0)
+    k = blur(thing, px) * (1 - pick.float())
+    return alpha * (1 - k) + torch.minimum(alpha, edge) * k
+
+
 def fill_missed(alpha, pick, rgb, px):
     """LTX only mattes what it reads as a subject: a thin pole or a flat patch can stay empty or half clear. Where the
     pick is mostly missing from the matte over an area, SAM's shape (fitted to the picture's edges) is used."""
@@ -1004,15 +1018,21 @@ class RotoPick:
                 "clicks": ("STRING", {"default": ""}),
                 # set by the Find button only: show what is there, then stop
                 "only_find": ("BOOLEAN", {"default": False}),
+                # the tick box on the panel. On: a run stops here until Go is pressed
+                "wait_for_go": ("BOOLEAN", {"default": True}),
+                # true only in the job that the Go button queues
+                "go": ("BOOLEAN", {"default": False}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     def pick(self, images, sam_model, sam_clip, manual_pick, find, keep, pick_frame, kind, confidence, hide_margin,
-             also_hide="", clicks="", only_find=False, unique_id=None):
+             also_hide="", clicks="", only_find=False, wait_for_go=False, go=False, unique_id=None):
         n, h, w = images.shape[:3]
         if not manual_pick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
+        waiting = waits(manual_pick, only_find, wait_for_go, go)
+        only_find = only_find or waiting         # show who is there, and nothing after this node runs
         t0, sam_id = time.time(), id(getattr(sam_model, "model", sam_model))
         sam_model = _loaded(sam_model)
         # somebody was clicked on a frame before anything was searched: start there, everybody on it is followed in one go
@@ -1114,6 +1134,11 @@ class RotoPick:
         if only_find:
             print("[RotoPick] %s | found %d%s | %.1f s" % (find, len(shown), "" if cast is None else ", %d of them come in later or "
                   "were found on another frame" % sum(a != at for _, _, a in shown), time.time() - t0))
+            if waiting:
+                ui["waiting"] = True
+                print("[RotoPick] waiting for your pick: choose on the node, then press Go")
+                stop = _blocker()
+                return {"ui": {"rotopick": [ui]}, "result": (stop(None),) * 3}
             return {"ui": {"rotopick": [ui]}, "result": (images, None, torch.zeros((n, h, w)))}
         if not chosen:
             print("[RotoPick] nothing to roto: '%s' found %d, keep = '%s'" % (find, len(shown), keep))
@@ -1210,9 +1235,20 @@ class RotoPick:
             maps = list(pool.map(one, range(n)))
         first = [int(t.any((1, 2)).argmax()) if t is not None else a for t, (_, _, a) in zip(tracks, items)]
         best = [int(t.sum((1, 2)).argmax()) if t is not None else a for t, (_, _, a) in zip(tracks, items)]
-        return {"views": [{"at": f, "frame": files[f], "ids": maps[f]} for f in range(n)], "size": list(size),
+        return {"clip": _FRAMES["key"][0], "views": [{"at": f, "frame": files[f], "ids": maps[f]} for f in range(n)], "size": list(size),
                 "names": [t or "clicked" for t, _, _ in items], "first": first, "best": best,
                 "chosen": [i + 1 for i in chosen], "at": at, "total": n}
+
+
+def waits(manual_pick, only_find=False, wait_for_go=False, go=False):
+    """does this run stop at Roto Pick until Go is pressed? (batch.py asks too: such a run is no try of the video)"""
+    return bool(manual_pick and wait_for_go and not go and not only_find)
+
+
+def _blocker():
+    """ComfyUI's "do not run what comes after this", without an error"""
+    from comfy_execution.graph_utils import ExecutionBlocker
+    return ExecutionBlocker
 
 
 class RotoPickFrames:
@@ -1229,7 +1265,7 @@ class RotoPickFrames:
 
     def frames(self, images):
         files, size = _frame_files(images)
-        return {"ui": {"rotopick": [{"views": [{"at": f, "frame": x, "ids": None} for f, x in enumerate(files)], "size": list(size),
+        return {"ui": {"rotopick": [{"clip": _FRAMES["key"][0], "views": [{"at": f, "frame": x, "ids": None} for f, x in enumerate(files)], "size": list(size),
                                      "names": [], "first": [], "best": [], "chosen": [], "at": 0, "total": len(files),
                                      "cuts": find_cuts(images), "clicks": None, "frames": True}]}}
 
@@ -1261,10 +1297,14 @@ class RotoFinish:
             "optional": {"fill_missing": ("BOOLEAN", {"default": True, "tooltip": "Where LTX left a picked thing empty (thin "
                                                                                  "poles, flat patches), use SAM's shape."}),
                          "roto_pick": ("ROTO_PICK", {"tooltip": "From Roto Pick. Not connected or switched off: LTX's matte "
-                                                                "as it is."})},
+                                                                "as it is."}),
+                         "only_picked": ("BOOLEAN", {"default": True, "tooltip": "Cut away solid things you did not pick, like a bag "
+                                                     "in the hands of the person you picked. Click the bag in Roto Pick to "
+                                                     "keep it. Off: LTX decides about things close to the pick."})},
         }
 
-    def finish(self, original, ltx_matte, clean_edges, solid_above, clear_below, roto_pick=None, fill_missing=True):
+    def finish(self, original, ltx_matte, clean_edges, solid_above, clear_below, roto_pick=None, fill_missing=True,
+               only_picked=True):
         dev = _device()
         n, h, w = original.shape[:3]
         if ltx_matte.shape[0] < n or ltx_matte.shape[1:3] != original.shape[1:3]:
@@ -1288,6 +1328,8 @@ class RotoFinish:
                     a = a * belongs(p, q, reach, 1.0 * px)
                     if fill_missing:
                         a = keep_solid(fill_missed(a, p, rgb, px), p, rgb, px, q, roto_pick.get("loose", False))
+                    if only_picked and roto_pick["kind"] == WHOLE:
+                        a = cut_unpicked(a, p, rgb, px)
             if clean_edges:
                 if not (roto_pick and roto_pick["kind"] == SURFACE):
                     a = open_gaps(rgb, a, min(h, w) / 540, q if roto_pick else None,
