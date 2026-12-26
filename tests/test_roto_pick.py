@@ -486,3 +486,16 @@ def test_a_bag_in_the_hands_is_rotoed_only_when_picked(rp):
     assert al[92:158, 114:258].max() < 0.02 and al[person][...].mean() > 0.98 and al[31:33, 112:138].min() > 0.9
     assert run(person | bag)[bag].mean() > 0.98                                 # clicked: all of it, no bite
     assert run(person, only_picked=False)[100:150, 115:150].min() > 0.9         # switched off: as before
+
+
+def test_go_rotos_everything_the_preview_showed(rp, monkeypatch):
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    monkeypatch.setattr(rp, "_blocker", lambda: lambda msg: ("stop", msg))
+    node = rp.RotoPick()
+    run = lambda **k: node.pick(img, None, None, True, "person", "", 0, "auto", 0.4, 8, wait_for_go=True, **k)
+    shown = run()["ui"]["rotopick"][0]
+    done = len(calls)
+    out = run(go=True)
+    assert out["ui"]["rotopick"][0]["names"] == shown["names"] == ["person", "person"]          # the second comes in later
+    assert out["result"][1]["pick"][12:].any() and float((out["result"][1]["pick"] & b).sum()) > 0.95 * float(b.sum())
+    assert len(calls) == done                                                                   # known from the preview
