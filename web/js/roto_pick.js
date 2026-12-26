@@ -16,7 +16,13 @@ const CSS = `
 .rtp-bar { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; padding:4px 6px; background:#252525; flex:0 0 auto; }
 .rtp-bar button { background:#383838; color:#ddd; border:1px solid #555; border-radius:4px; cursor:pointer; padding:1px 8px; }
 .rtp-bar .rtp-find { background:#2d5a8a; border-color:#4a7fb5; font-weight:bold; }
-.rtp-bar .rtp-go { background:#2c7a3f; border-color:#4fb368; color:#fff; font-weight:bold; }
+.rtp-go { flex:0 0 auto; display:block; width:calc(100% - 12px); min-height:46px; margin:6px; padding:6px 12px; border-radius:8px;
+          border:2px solid #7be495; background:#23994a; color:#fff; font:bold 18px/1.2 sans-serif; cursor:pointer; }
+.rtp-go:hover { background:#2bb558; }
+.rtp-go:disabled { background:#2d322e; border-color:#4a524c; color:#a9b3ab; font-size:14px; cursor:default; }
+.rtp-go.ready { animation:rtp-ready 1.6s ease-in-out infinite; }
+@keyframes rtp-ready { 50% { box-shadow:0 0 0 4px rgba(123,228,149,.45); } }
+@media (prefers-reduced-motion: reduce) { .rtp-go.ready { animation:none; box-shadow:0 0 0 3px rgba(123,228,149,.45); } }
 .rtp-bar label { display:flex; align-items:center; gap:4px; cursor:pointer; white-space:nowrap; }
 .rtp-bar button:disabled { opacity:.5; cursor:wait; }
 .rtp-bar input[type=range] { flex:1 1 90px; min-width:70px; }
@@ -59,8 +65,8 @@ function setupNode(node) {
     }
     const W = (n) => node.widgets?.find((x) => x.name === n);
     const set = (n, v) => { const w = W(n); if (w && w.value !== v) { w.value = v; w.callback?.(v); node.graph?.setDirtyCanvas?.(true, true); } };
-    const cw = W("clicks"), of = W("only_find"), wg = W("wait_for_go"), gw = W("go");
-    for (const w of [cw, of, wg, gw]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
+    const cw = W("clicks"), of = W("only_find"), wg = W("wait_for_go"), gw = W("go"), vw = W("clip");
+    for (const w of [cw, of, wg, gw, vw]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
 
     const root = el("div", "rtp"), bar = el("div", "rtp-bar"), view = el("div", "rtp-view"), chips = el("div", "rtp-chips");
     const load = el("button", "rtp-find", "🎞 Load video");
@@ -87,11 +93,15 @@ function setupNode(node) {
     next.title = "One frame on (right arrow; with Shift 10)";
     const info = el("span", "rtp-info", "");
     const canvas = el("canvas"), msg = el("div", "rtp-msg", "Press Load video, move to any frame and click the person to roto, then press Go. Or press Find to number everybody.");
-    bar.append(load, find, goBtn, wait, all, noClicks, back, slider, next, where, info);
+    bar.append(load, find, wait, all, noClicks, back, slider, next, where, info);
     view.append(canvas, msg);
-    root.append(bar, view, chips);
+    root.append(bar, goBtn, view, chips);      // Go is a wide bar of its own, always in sight above the picture
     root.tabIndex = -1;
-    const st = { data: null, at: 0, want: 0, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, moved: false, clip: null, sent: false };
+    const st = { data: null, at: 0, want: 0, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, moved: false, sent: false,
+        ok: false, fresh: false, done: false,      // done: the video of this pick is finished, the next job would take another video
+        // the video the numbers and clicks belong to: kept in the workflow, so that a pick saved with it is not used on another video
+        get clip() { return vw?.value || ""; },
+        set clip(v) { if (vw) vw.value = v; } };
 
     const clicks = () => { try { return JSON.parse(cw?.value || "[]"); } catch { return []; } };
     const only = () => clicks().filter((c) => c[2] && c[4] === 1);       // clicked before anything was searched: just these
@@ -169,8 +179,13 @@ function setupNode(node) {
     function syncGo() {
         const d = st.data, n = d?.names.length ?? 0, clicked = clicks().some((c) => c[2]);
         tick.checked = !!wg?.value;
-        goBtn.disabled = st.sent || view.classList.contains("busy") || W("manual_pick")?.value === false || !d || !(clicked || (!d.frames && n));
-        goBtn.textContent = !goBtn.disabled && !d.frames && !st.stale ? `▶ Go: roto ${chosen().size} of ${n}` : "▶ Go";
+        const busy = view.classList.contains("busy"), off = W("manual_pick")?.value === false;
+        goBtn.disabled = st.sent || st.done || busy || off || !d || !(clicked || (!d.frames && n));
+        goBtn.classList.toggle("ready", !goBtn.disabled);
+        goBtn.textContent = off ? "Automatic is on: press Run" : st.sent ? "Roto is running …" : busy ? "Looking at the video …" :
+            st.done ? "✓ Done. Press Run for the next video" :
+            !d ? "▶ GO   (first press Load video, Find or Run)" : goBtn.disabled ? "▶ GO   (first click who to roto in the picture)" :
+                d.frames || st.stale ? "▶ GO: roto what I clicked" : `▶ GO: roto ${chosen().size} of ${n}`;
     }
 
     // the clicks the last run has turned into numbers become plain numbers in `keep`
@@ -250,8 +265,11 @@ function setupNode(node) {
     async function show(d) {
         view.classList.remove("busy");
         load.disabled = find.disabled = false;
-        // numbers and clicks belong to one video: when Run stops at the next one, start with a clean pick
-        if (d.waiting && st.clip && d.clip !== st.clip) {
+        // numbers and clicks belong to one video: when another one is shown, start with a clean pick
+        // (clicks from a workflow saved before 0.7.1 do not say which video they were made on: those go too).
+        // The node does the same with the job itself, see _other_clip
+        if (d.waiting || d.frames || d.looked) { st.fresh = true; st.done = false; }
+        if (d.other || (d.waiting || d.frames) && (st.clip ? d.clip !== st.clip : clicks().length)) {
             const old = clicks().length > 0;
             set("keep", "");
             set("clicks", "");
@@ -342,6 +360,7 @@ function setupNode(node) {
     async function press(text, name, job) {
         view.classList.add("busy");
         load.disabled = find.disabled = true;
+        syncGo();
         info.textContent = text;
         try { await job(); } catch (e) {
             console.error("[RotoTools]", name, e);
@@ -356,8 +375,8 @@ function setupNode(node) {
     }));
     find.addEventListener("click", () => press("Looking through the clip…", "Find", async () => {
         const sent = cw?.value, d = await look((n) => ({ ...n, inputs: { ...n.inputs, only_find: true } }));
-        if (cw?.value === sent) settle(d);
-        await show(d);
+        if (cw?.value === sent && !d.other) settle(d);
+        await show({ ...d, looked: true });
     }));
     // The whole workflow, through ComfyUI's own queue, so that every node shows its result. `go` is true in this one job only:
     // the widget itself stays off, so neither a saved workflow nor the Run button can start a roto by itself
@@ -366,6 +385,7 @@ function setupNode(node) {
         syncGo();
         if (goBtn.disabled) return;
         st.sent = st.pass = true;
+        st.ok = st.fresh = false;
         draw();
         try {
             if (await app.queuePrompt(0, 1) === false) throw new Error("ComfyUI did not take the job");
@@ -401,11 +421,12 @@ function setupNode(node) {
         w.callback = function () { const r = cb?.apply(this, arguments); if (!["keep", "manual_pick", "wait_for_go"].includes(n)) st.stale = !!st.data; draw(); syncGo(); return r; };
     }
 
-    const widget = node.addDOMWidget("roto_pick_view", "rototools_pick", root, { serialize: false, hideOnZoom: false, getMinHeight: () => 260 });
+    const widget = node.addDOMWidget("roto_pick_view", "rototools_pick", root, { serialize: false, hideOnZoom: false, getMinHeight: () => 320 });
     widget.serialize = false;
     node.rotoPick = { show, draw, toggle, st, go, syncGo,
         failed: () => { view.classList.remove("busy"); load.disabled = find.disabled = false; syncGo(); },
-        ended: () => { if (st.sent) { st.sent = false; syncGo(); draw(); } } };
+        succeeded: () => { if (st.sent) st.ok = true; },
+        ended: () => { if (st.sent) { st.sent = false; st.done = st.ok && !st.fresh; syncGo(); draw(); } } };
     syncGo();
     node.setSize([Math.max(node.size[0], 520), Math.max(node.size[1], 680)]);
 }
@@ -422,6 +443,7 @@ app.registerExtension({
     setup() {
         const each = (what) => { for (const n of (app.rootGraph ?? app.graph)?._nodes ?? []) n.rotoPick?.[what](); };
         api.addEventListener("execution_error", () => each("failed"));
+        api.addEventListener("execution_success", () => each("succeeded"));
         // the queue is empty: the job of Go is over, also when it was stopped or taken out before it began
         api.addEventListener("status", (e) => { if (e.detail?.exec_info?.queue_remaining === 0) each("ended"); });
     },

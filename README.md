@@ -81,7 +81,7 @@ LTX alpha-gen rotos whatever it reads as the main subject. With this node **you*
 1. Press **🎞 Load video**: every frame of the shot, without running SAM.
 2. Move frame by frame: slider, **◀ ▶** or the arrow keys (Shift = 10 frames).
 3. **Click the person**, also somebody who only comes in halfway. Click more people if you want more; click a mark again to take it back.
-4. Press **▶ Go**. They are followed from that frame **back to the start and on to the end**, and the roto starts.
+4. Press the big green **▶ GO** button above the picture. They are followed from that frame **back to the start and on to the end**, and the roto starts.
 
 **Wait for Go** (on by default): ComfyUI's own Run finds the people in the video, shows them on the node and stops there. Nothing is rotoed until you press Go. Switch it off for a big batch that uses the same words for every video: Run then rotos straight away.
 
@@ -133,7 +133,7 @@ can ask for them in the large middle, as steps. Add this to `extra` in the workf
 "rototools_app": {
   "steps": [
     { "title": "Videos", "node": 133, "widget": "video_batch_preview", "hint": "Drop videos or folders here." },
-    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto, then press Go.", "hint_off": "Just press Run." },
+    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto, then press the green GO button.", "hint_off": "Just press Run." },
     { "title": "Live",   "node": 110, "widget": "preview",             "hint": "The roto while it is being made." },
     { "title": "Review", "node": 134, "widget": "vr_player",           "hint": "Drag the line to compare." }
   ],
