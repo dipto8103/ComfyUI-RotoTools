@@ -403,9 +403,13 @@ def reset_attempts():
 
 
 def only_looking(prompt):
-    """True for the jobs of Roto Pick's Load video and Find buttons: they show the next shot, they do not roto it"""
+    """True for the jobs that show the next shot and do not roto it: Roto Pick's Load video and Find buttons, and a run that
+    stops at Roto Pick until Go is pressed"""
+    def stops(x):
+        return x.get("only_find") is True or (x.get("manual_pick") is not False and x.get("wait_for_go") is True
+                                              and x.get("go") is not True)
     return any(n.get("class_type") == "RotoPickFrames" or
-               n.get("class_type") == "RotoPick" and (n.get("inputs") or {}).get("only_find") is True
+               n.get("class_type") == "RotoPick" and stops(n.get("inputs") or {})
                for n in (prompt or {}).values() if isinstance(n, dict))
 
 

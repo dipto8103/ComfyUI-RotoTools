@@ -139,3 +139,11 @@ def test_readout_compare(nodes_mod, make_frames):
 
 def test_mappings(nodes_mod):
     assert set(nodes_mod.NODE_CLASS_MAPPINGS) == set(nodes_mod.NODE_DISPLAY_NAME_MAPPINGS)
+
+
+def test_almost_solid_is_saved_as_solid(nodes_mod, make_frames, tmp_path):
+    x = make_frames(1)
+    x.arr[:] = 0.9999
+    run_save(nodes_mod, x, tmp_path)
+    with zipfile.ZipFile(tmp_path / "frame.zip") as zf:
+        assert Image.open(io.BytesIO(zf.read(zf.namelist()[0]))).getpixel((4, 4)) == (255, 255, 255, 255)

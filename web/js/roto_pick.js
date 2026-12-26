@@ -1,8 +1,9 @@
 // ComfyUI-RotoTools: the picker on "Roto Pick (SAM 3.1)".
-// Load video shows every frame (no SAM, seconds): scrub, click a person on any frame, Run. Find runs only this node too and
+// Load video shows every frame (no SAM, seconds): scrub, click a person on any frame, Go. Find runs only this node too and
 // numbers everybody in the clip. Each frame comes as a picture + a map of object numbers. Clicking an object puts it in /
 // takes it out of `keep` (no new run needed); clicking where nothing was found adds a click point, which the next Find or
-// Run turns into an object and follows to the start and to the end of the clip.
+// Go turns into an object and follows to the start and to the end of the clip.
+// "Wait for Go" ticked: ComfyUI's own Run stops at this node and shows who is there. Only the Go button lets a job through to LTX.
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
@@ -15,6 +16,8 @@ const CSS = `
 .rtp-bar { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; padding:4px 6px; background:#252525; flex:0 0 auto; }
 .rtp-bar button { background:#383838; color:#ddd; border:1px solid #555; border-radius:4px; cursor:pointer; padding:1px 8px; }
 .rtp-bar .rtp-find { background:#2d5a8a; border-color:#4a7fb5; font-weight:bold; }
+.rtp-bar .rtp-go { background:#2c7a3f; border-color:#4fb368; color:#fff; font-weight:bold; }
+.rtp-bar label { display:flex; align-items:center; gap:4px; cursor:pointer; white-space:nowrap; }
 .rtp-bar button:disabled { opacity:.5; cursor:wait; }
 .rtp-bar input[type=range] { flex:1 1 90px; min-width:70px; }
 .rtp-frame { min-width:74px; text-align:center; font-weight:bold; color:#fff; }
@@ -56,14 +59,21 @@ function setupNode(node) {
     }
     const W = (n) => node.widgets?.find((x) => x.name === n);
     const set = (n, v) => { const w = W(n); if (w && w.value !== v) { w.value = v; w.callback?.(v); node.graph?.setDirtyCanvas?.(true, true); } };
-    const cw = W("clicks"), of = W("only_find");
-    for (const w of [cw, of]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
+    const cw = W("clicks"), of = W("only_find"), wg = W("wait_for_go"), gw = W("go");
+    for (const w of [cw, of, wg, gw]) if (w) { w.hidden = true; w.options = w.options || {}; w.options.hidden = true; w.computeSize = () => [0, -4]; }
 
     const root = el("div", "rtp"), bar = el("div", "rtp-bar"), view = el("div", "rtp-view"), chips = el("div", "rtp-chips");
     const load = el("button", "rtp-find", "🎞 Load video");
     load.title = "Show every frame of the video, without searching. Then move to any frame and click the person to roto";
     const find = el("button", "rtp-find", "🔍 Find");
     find.title = "Look through the whole clip for the words in `find` (only this node runs). Everybody gets a number, also who comes in later";
+    const goBtn = el("button", "rtp-go", "▶ Go");
+    goBtn.title = "Roto what is picked now. Nothing is rotoed before you press this";
+    const wait = el("label"), tick = el("input");
+    tick.type = "checkbox";
+    wait.title = "On: Run only shows who is in the video and stops, until you press Go. Off: Run rotos straight away, " +
+        "with the same words, numbers and clicks for every video (for big batches)";
+    wait.append(tick, "Wait for Go");
     const all = el("button", null, "All"), noClicks = el("button", null, "Clear clicks");
     all.title = "Roto everything that was found";
     noClicks.title = "Forget the points you clicked";
@@ -76,12 +86,12 @@ function setupNode(node) {
     back.title = "One frame back (left arrow; with Shift 10)";
     next.title = "One frame on (right arrow; with Shift 10)";
     const info = el("span", "rtp-info", "");
-    const canvas = el("canvas"), msg = el("div", "rtp-msg", "Press Load video, move to any frame and click the person to roto. Or press Find to number everybody.");
-    bar.append(load, find, all, noClicks, back, slider, next, where, info);
+    const canvas = el("canvas"), msg = el("div", "rtp-msg", "Press Load video, move to any frame and click the person to roto, then press Go. Or press Find to number everybody.");
+    bar.append(load, find, goBtn, wait, all, noClicks, back, slider, next, where, info);
     view.append(canvas, msg);
     root.append(bar, view, chips);
     root.tabIndex = -1;
-    const st = { data: null, at: 0, want: 0, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, moved: false };
+    const st = { data: null, at: 0, want: 0, img: null, ids: null, w: 0, h: 0, centers: [], stale: false, moved: false, clip: null, sent: false };
 
     const clicks = () => { try { return JSON.parse(cw?.value || "[]"); } catch { return []; } };
     const only = () => clicks().filter((c) => c[2] && c[4] === 1);       // clicked before anything was searched: just these
@@ -144,13 +154,23 @@ function setupNode(node) {
         const missed = st.data.names.map((_, i) => i + 1).filter((i) => !on.has(i) && (st.data.first?.[i - 1] ?? 0) > st.data.at);
         const fr = (c) => (c[3] ?? st.data.at) + 1;
         where.textContent = `${st.want + 1} / ${st.data.total}`;
-        info.textContent = (st.stale && !plain ? "Changed: press Find to see it, or just Run." :
-            plain ? (pts.length ? `${pts.length} clicked (frame ${pts.map(fr).join(", ")}). Press Run: followed to the start and the end. Find shows the masks first.` :
-                "Move to any frame and click the person to roto.") :
-                n ? `${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""}` +
+        syncGo();
+        info.textContent = (st.sent ? "Roto is running with the pick you gave Go for. Changes now count for the next one. " : "") +
+            (st.stale && !plain ? "Changed: press Find to see it, or just Go." :
+            plain ? (pts.length ? `${pts.length} clicked (frame ${pts.map(fr).join(", ")}). Press Go: followed to the start and the end. Find shows the masks first.` :
+                "Move to any frame and click the person to roto, then press Go.") :
+                n ? `${st.data.waiting && !st.sent ? "Waiting for you: click who to roto, then press Go · " : ""}${on.size} of ${n} picked${st.data.kind ? " · " + st.data.kind.split(" (")[0] : ""}` +
                     (missed.length ? ` · not picked, comes in later: ${missed.join(", ")}` : "") :
                     "Nothing found: try another word or a lower confidence.") +
             (cuts.length ? ` · ⚠ CUT at frame ${cuts.map((c) => c + 1).join(", ")}: a person can be lost or mixed up there, use one clip per shot` : "");
+    }
+
+    // Go says what it will do, and is off when there is nothing to do it with
+    function syncGo() {
+        const d = st.data, n = d?.names.length ?? 0, clicked = clicks().some((c) => c[2]);
+        tick.checked = !!wg?.value;
+        goBtn.disabled = st.sent || view.classList.contains("busy") || W("manual_pick")?.value === false || !d || !(clicked || (!d.frames && n));
+        goBtn.textContent = !goBtn.disabled && !d.frames && !st.stale ? `▶ Go: roto ${chosen().size} of ${n}` : "▶ Go";
     }
 
     // the clicks the last run has turned into numbers become plain numbers in `keep`
@@ -230,6 +250,15 @@ function setupNode(node) {
     async function show(d) {
         view.classList.remove("busy");
         load.disabled = find.disabled = false;
+        // numbers and clicks belong to one video: when Run stops at the next one, start with a clean pick
+        if (d.waiting && st.clip && d.clip !== st.clip) {
+            const old = clicks().length > 0;
+            set("keep", "");
+            set("clicks", "");
+            d = old ? { ...d, clicks: null } : d;
+        }
+        if (d.clip) st.clip = d.clip;
+        syncGo();
         if (d.off) { msg.textContent = "Switched OFF: LTX decides what to roto, as before."; msg.style.display = ""; return; }
         try {
             const stay = st.moved && st.data?.total === d.total ? st.want : d.at;        // stay where the user was looking
@@ -330,6 +359,24 @@ function setupNode(node) {
         if (cw?.value === sent) settle(d);
         await show(d);
     }));
+    // The whole workflow, through ComfyUI's own queue, so that every node shows its result. `go` is true in this one job only:
+    // the widget itself stays off, so neither a saved workflow nor the Run button can start a roto by itself
+    if (gw) gw.serializeValue = () => st.pass === true;
+    goBtn.addEventListener("click", async () => {
+        syncGo();
+        if (goBtn.disabled) return;
+        st.sent = st.pass = true;
+        draw();
+        try {
+            if (await app.queuePrompt(0, 1) === false) throw new Error("ComfyUI did not take the job");
+        } catch (e) {
+            console.error("[RotoTools] Go", e);
+            st.sent = false;
+            draw();
+            info.textContent = "Go did not work: " + (e?.message || e);
+        } finally { st.pass = false; }
+    });
+    tick.addEventListener("change", () => { set("wait_for_go", tick.checked); draw(); });
     all.addEventListener("click", () => { set("keep", ""); draw(); });
     noClicks.addEventListener("click", () => {
         const k = parseKeep(W("keep")?.value), gone = (i) => st.data?.names[i - 1] === "clicked";
@@ -347,16 +394,19 @@ function setupNode(node) {
         e.stopPropagation();                     // ComfyUI would move the selected node
         step(by * (e.shiftKey ? 10 : 1));
     });
-    for (const n of ["find", "keep", "pick_frame", "confidence", "also_hide"]) {
+    for (const n of ["find", "keep", "pick_frame", "confidence", "also_hide", "manual_pick", "wait_for_go"]) {
         const w = W(n);
         if (!w) continue;
         const cb = w.callback;
-        w.callback = function () { const r = cb?.apply(this, arguments); if (n !== "keep") st.stale = !!st.data; draw(); return r; };
+        w.callback = function () { const r = cb?.apply(this, arguments); if (!["keep", "manual_pick", "wait_for_go"].includes(n)) st.stale = !!st.data; draw(); syncGo(); return r; };
     }
 
     const widget = node.addDOMWidget("roto_pick_view", "rototools_pick", root, { serialize: false, hideOnZoom: false, getMinHeight: () => 260 });
     widget.serialize = false;
-    node.rotoPick = { show, draw, toggle, st, go, failed: () => { view.classList.remove("busy"); load.disabled = find.disabled = false; } };
+    node.rotoPick = { show, draw, toggle, st, go, syncGo,
+        failed: () => { view.classList.remove("busy"); load.disabled = find.disabled = false; syncGo(); },
+        ended: () => { if (st.sent) { st.sent = false; syncGo(); draw(); } } };
+    syncGo();
     node.setSize([Math.max(node.size[0], 520), Math.max(node.size[1], 680)]);
 }
 
@@ -370,6 +420,9 @@ app.registerExtension({
         nodeType.prototype.onExecuted = function (m) { const r = executed?.apply(this, arguments); if (m?.rotopick?.[0]) this.rotoPick?.show(m.rotopick[0]); return r; };
     },
     setup() {
-        api.addEventListener("execution_error", () => { for (const n of app.graph?._nodes ?? []) n.rotoPick?.failed(); });
+        const each = (what) => { for (const n of (app.rootGraph ?? app.graph)?._nodes ?? []) n.rotoPick?.[what](); };
+        api.addEventListener("execution_error", () => each("failed"));
+        // the queue is empty: the job of Go is over, also when it was stopped or taken out before it began
+        api.addEventListener("status", (e) => { if (e.detail?.exec_info?.queue_remaining === 0) each("ended"); });
     },
 });
