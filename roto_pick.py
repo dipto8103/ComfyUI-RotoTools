@@ -1076,7 +1076,8 @@ class RotoPick:
         # ---- the whole clip: who else comes in? (without `keep` and clicks everything called so is picked on every
         # frame anyway; only a part, which stays on its person, has to know about new people)
         cast, key = None, _clip_key(images, find, also_hide, kind, confidence, at, sam_id)
-        need = bool(only_find or wanted or points or not items)
+        # Go rotos what the preview showed, so it needs the same list: a thing only found on a later frame was dropped without it
+        need = bool(only_find or go or wanted or points or not items)
         if parts and not need:
             need = _SEEN.get("key") == key or more_people(sam_model, sam_clip, images, len(people))
         if need and n > 1 and not surface:

@@ -3,6 +3,10 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
+## [0.7.2] - 2026-12-26
+### Fixed
+- **Roto Pick**: with everything picked, Go left out things that were only found on a later frame, although the preview showed them with a number.
+
 ## [0.7.1] - 2026-12-26
 ### Changed
 - **Roto Pick**: **▶ GO** is now a big green button of its own above the picture, in the node and in the App Mode view. It lights up when it can be pressed; until then it says what to do first. After a finished roto it stays off until the next video is shown: pressed again, it would have rotoed the next video with the old pick.
