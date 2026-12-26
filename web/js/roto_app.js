@@ -173,7 +173,8 @@ function build(panel, cfg) {
             if (p.sub.textContent !== t) p.sub.textContent = t;
         }
         let h = s?.hint || "";
-        if (s === picker) h = mode?.value ? h : s.hint_off || h;
+        if (s === picker) h = !mode?.value ? s.hint_off || h : !picker.node.widgets.find((w) => w.name === "wait_for_go")?.value ? h :
+            "Press Load video or Run, click who to roto in the picture, then press the big green GO button.";
         if (s?.widget.name === "vr_player") {
             const read = run.text || app.nodeOutputs?.[String(cfg.readout)]?.text?.[0];
             if (read) h = read.split("\n").filter((x) => !/^W /.test(x)).join("  ·  ") + (save ? `\nSave folder: ${save}` : "");
@@ -183,7 +184,7 @@ function build(panel, cfg) {
         mine.classList.toggle("on", !!mode?.value);
         const waits = mode?.value && picker.node.widgets.find((w) => w.name === "wait_for_go")?.value;      // one video at a time
         const n = s?.widget.name === "video_batch_preview" && !waits ? todo(s.node).left - run.queue : 0;      // not asked for yet
-        if (s?.widget.name === "video_batch_preview" && waits) h += (h ? "\n" : "") + "Run finds the people in the next video and stops at Pick. Nothing is rotoed before you press Go there.";
+        if (s?.widget.name === "video_batch_preview" && waits) h += (h ? "\n" : "") + "Run finds the people in the next video and stops at Pick. Nothing is rotoed before you press the green GO button there.";
         const own = picker && mode?.value && picker.node.widgets.some((w) => (w.name === "clicks" || w.name === "keep") && String(w.value || "").trim());
         all.title = own ? "Careful: what you picked in one video is used for all of them. The person with that number can be somebody else there"
             : "Run every video that is not done and not left out, one after the other";

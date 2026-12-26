@@ -454,6 +454,22 @@ def test_a_run_stops_until_go(rp, monkeypatch):
     assert not rp.waits(False, wait_for_go=True)                                # automatic roto never waits
 
 
+def test_a_pick_is_not_used_on_another_video(rp, monkeypatch):
+    img, a, b, calls = fake_world(rp, monkeypatch)
+    monkeypatch.setattr(rp, "_blocker", lambda: lambda msg: ("stop", msg))
+    node, this = rp.RotoPick(), rp._clip_key(img)[0]
+    run = lambda **k: node.pick(img, None, None, True, "person", "2", 0, "auto", 0.4, 8, **k)
+    assert isinstance(run(wait_for_go=True, go=True, clip=this)["result"][1], dict)            # picked on this one
+    out = run(wait_for_go=True, go=True, clip="another")                                        # Go, but the next video came in
+    ui = out["ui"]["rotopick"][0]
+    assert out["result"] == (("stop", None),) * 3 and ui["waiting"] is True and ui["other"] is True
+    assert ui["chosen"] == [1, 2]                                                               # and nothing of the old pick is left
+    old = "[[0.2,0.6,1,0],[0.1,0.6,1,0]]"                                                       # clicks saved by an older version
+    ui = run(wait_for_go=True, clicks=old, clip="")["ui"]["rotopick"][0]
+    assert ui["other"] is True and ui["names"] == ["person", "person"]
+    assert isinstance(run(wait_for_go=False, clip="another")["result"][1], dict)                # a batch: the same pick for every video
+
+
 def test_a_bag_in_the_hands_is_rotoed_only_when_picked(rp):
     h, w = 200, 300
     person, bag = np.zeros((h, w), bool), np.zeros((h, w), bool)

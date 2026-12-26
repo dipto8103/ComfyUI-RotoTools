@@ -3,6 +3,14 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
+## [0.7.1] - 2026-12-26
+### Changed
+- **Roto Pick**: **▶ GO** is now a big green button of its own above the picture, in the node and in the App Mode view. It lights up when it can be pressed; until then it says what to do first. After a finished roto it stays off until the next video is shown: pressed again, it would have rotoed the next video with the old pick.
+- **App Mode view**: with *Wait for Go* on, the Pick step always says to press GO, also in workflows saved with the older text ("press Run").
+### Fixed
+- **Roto Pick**: Go on another video than the one you picked on no longer rotos it with the old pick: the run stops there and shows who is in it (`clip`, a hidden input). With *Wait for Go* off nothing changes: one pick for the whole batch.
+- **Roto Pick**: numbers and clicks picked on one video were still used on the next one after *Load video*, or after opening a saved workflow. Another video now starts with a clean pick. Clicks saved in a workflow before this version are cleared too, because they do not say which video they belong to.
+
 ## [0.7.0] - 2026-12-26
 ### Added
 - **Roto Pick**: **▶ Go** button and **Wait for Go** switch (on by default). A run now stops at Roto Pick, shows who is in the video and waits; LTX starts only when you press Go. Before, Run went straight on with everybody picked while you were still choosing. For big batches with the same words for every video, switch *Wait for Go* off: Run works as before.

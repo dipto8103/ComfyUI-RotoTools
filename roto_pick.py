@@ -1022,15 +1022,22 @@ class RotoPick:
                 "wait_for_go": ("BOOLEAN", {"default": True}),
                 # true only in the job that the Go button queues
                 "go": ("BOOLEAN", {"default": False}),
+                # the video that keep and clicks were picked on (see _clip_key): they are not used on another one
+                "clip": ("STRING", {"default": ""}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     def pick(self, images, sam_model, sam_clip, manual_pick, find, keep, pick_frame, kind, confidence, hide_margin,
-             also_hide="", clicks="", only_find=False, wait_for_go=False, go=False, unique_id=None):
+             also_hide="", clicks="", only_find=False, wait_for_go=False, go=False, clip=None, unique_id=None):
         n, h, w = images.shape[:3]
         if not manual_pick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
+        other = wait_for_go and self._other_clip(images, clip, clicks)
+        if other:                                # the next video came in: start clean, and ask again also when Go was pressed
+            if keep or clicks:
+                print("[RotoPick] this is another video than the one you picked on: the old numbers and clicks are not used")
+            keep, clicks, go = "", "", False
         waiting = waits(manual_pick, only_find, wait_for_go, go)
         only_find = only_find or waiting         # show who is there, and nothing after this node runs
         t0, sam_id = time.time(), id(getattr(sam_model, "model", sam_model))
@@ -1134,6 +1141,7 @@ class RotoPick:
         if only_find:
             print("[RotoPick] %s | found %d%s | %.1f s" % (find, len(shown), "" if cast is None else ", %d of them come in later or "
                   "were found on another frame" % sum(a != at for _, _, a in shown), time.time() - t0))
+            ui["other"] = other
             if waiting:
                 ui["waiting"] = True
                 print("[RotoPick] waiting for your pick: choose on the node, then press Go")
@@ -1175,6 +1183,14 @@ class RotoPick:
         ui["kind"] = kind
         return {"ui": {"rotopick": [ui]},
                 "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, room(n, h, w).copy_(pick))}
+
+    @classmethod
+    def _other_clip(cls, images, clip, clicks):
+        """were the numbers and clicks picked on another video? None: the caller does not say (a workflow run without the panel).
+        Empty: saved before the video was kept with the pick. Clicks are then from an older session, for whatever video"""
+        if clip is None:
+            return False
+        return clip != _clip_key(images)[0] if clip else bool(cls._clicked(clicks))
 
     @staticmethod
     def _clicked(text, at=0):
