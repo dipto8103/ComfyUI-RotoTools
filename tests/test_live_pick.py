@@ -116,7 +116,7 @@ def test_a_saved_pick_is_the_same_after_loading(world, tmp_path):
         q = new(world).load(path, "clip")
         for m, n in zip(p.masks()[:2], q.masks()[:2]):
             assert torch.equal(m, n)
-    with pytest.raises(ValueError, match="pick again"):
+    with pytest.raises(ValueError, match="another length"):
         new(world).load(path, "another")
 
 

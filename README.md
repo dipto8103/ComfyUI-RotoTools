@@ -89,7 +89,7 @@ LTX alpha-gen rotos whatever it reads as the main subject. With this node **you*
 - **Only a part**: add just a hat, or cut a bag out of a person. A name works too: type `hair` or `red car` and press Enter.
 - Move with the slider or the arrow keys (Shift = 10 frames) and add or remove on any frame, also somebody who only comes in halfway. **Undo** is Ctrl+Z; A and R switch between Add and Remove.
 - **Make it automatic**: no pick in this shot after all.
-- Picks are kept in ComfyUI's user folder (`rototools`), also after a restart. **✎ pick again** on a shot throws its pick away. When the video file changes, its pick is asked for again.
+- Picks are kept in ComfyUI's user folder (`rototools`), also after a restart. **✎ pick again** on a shot throws its pick away. When the video file changes, or the start frame or length you use of it, its pick is asked for again.
 
 **One clip** (any other video loader): Run opens the clip in Roto Pick; GO starts its roto.
 

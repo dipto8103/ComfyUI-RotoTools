@@ -1064,7 +1064,12 @@ class RotoPick:
             if end != "go":
                 return through
         else:
-            picker.load(p.file_of(key), clip)
+            try:
+                picker.load(p.file_of(key), clip)
+            except (OSError, ValueError, KeyError) as e:
+                p.outdated(key)
+                print("[RotoPick] %s: %s It is shown again after the other shots." % (shot["name"], e))
+                return {"ui": {"rotopick": [{"outdated": True}]}, "result": (_blocker()(None),) * 3}
         t0 = time.time()
         pick, hide, kind, words = picker.masks(kind)
         out = self._for_ltx(images, pick, hide, kind, words, hide_margin)

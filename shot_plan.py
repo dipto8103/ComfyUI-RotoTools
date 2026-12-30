@@ -242,6 +242,13 @@ class Plan:
                 self.now = {"key": key, "name": name, "how": "saved" if saved else "auto"}
             self.tell()
 
+    def outdated(self, key):
+        """the saved pick does not fit the clip any more (other start frame, length or crop): ask again, after the others"""
+        with self.lock:
+            self.owed += 1                       # this job rotoed nothing
+            self.now = None
+            self.again(key)
+
     def working(self, text, part=None, every=0.25):
         now = time.monotonic()
         with self.lock:

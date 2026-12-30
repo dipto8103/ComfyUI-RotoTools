@@ -362,8 +362,7 @@ class Picker:
         with np.load(path, allow_pickle=False) as d:
             head = json.loads(str(d["head"]))
             if [head["n"], head["h"], head["w"], head["clip"]] != [self.n, self.h, self.w, key]:
-                raise ValueError("Roto Pick: this shot is not the one you picked on any more (it was cropped or changed since). "
-                                 "Press \"pick again\" on it in the grid.")
+                raise ValueError("the saved pick was made on another length or crop of this shot.")
             for k, o in enumerate(head["things"]):
                 t = Thing(o["id"], o["term"], o["at"], torch.from_numpy(np.unpackbits(d["m%d" % k], axis=-1, count=self.w).astype(bool)),
                           o["by"], o["pick"], o["cut"])

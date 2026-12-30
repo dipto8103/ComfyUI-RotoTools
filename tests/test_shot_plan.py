@@ -199,3 +199,18 @@ def test_go_is_not_forgotten_while_the_first_job_is_slow_to_arrive(sp, tmp_path,
     jobs[0] = 0
     time.sleep(3)
     assert p.phase == "idle" and not p.marked
+
+
+def test_a_pick_that_does_not_fit_any_more_is_asked_again_after_the_others(sp, plan, shots):
+    key = sp.key_of(shots[0]["path"])
+    plan.mark([key], True)
+    os.makedirs(os.path.dirname(plan.file_of(key)), exist_ok=True)
+    open(plan.file_of(key), "wb").close()
+    plan.picks[key] = sp._sig(key)
+    assert plan.next_shot(shots, pressing(plan, "mark"))[1] == "saved"
+    plan.outdated(key)
+    assert plan.owed == 1
+    for i in range(1, 5):
+        shot, how = plan.next_shot([shots[0]] + shots[i:], pressing(plan))
+        assert (shot["name"], how) == ("shot%d" % i, "auto")
+    assert plan.next_shot(shots[:1], pressing(plan))[1] == "edit"
