@@ -405,19 +405,18 @@ def test_every_frame_can_be_scrubbed(rp, monkeypatch, tmp_path):
     monkeypatch.setattr(rp.folder_paths, "get_temp_directory", lambda: str(tmp_path), raising=False)
     rp._FRAMES.clear()
     img = torch.rand(9, 32, 48, 3)
-    d = rp.RotoPickFrames().frames(img)["ui"]["rotopick"][0]
-    assert [v["at"] for v in d["views"]] == list(range(9)) and d["total"] == 9 and d["size"] == [48, 32]
-    assert all((tmp_path / v["frame"]["filename"]).is_file() for v in d["views"])
+    files, size = rp._frame_files(img)
+    assert len(files) == 9 and size == (48, 32) and all((tmp_path / f["filename"]).is_file() for f in files)
     padded = torch.cat([img, img[-1:].expand(6, -1, -1, -1)])                    # what the workflow adds for LTX is not shown
-    assert rp.RotoPickFrames().frames(padded)["ui"]["rotopick"][0]["total"] == 9
+    assert len(rp._frame_files(padded)[0]) == 9
     rp._FRAMES.clear()
-    d = rp.RotoPickFrames().frames(img)["ui"]["rotopick"][0]
+    files = rp._frame_files(img)[0]
     m = torch.zeros(32, 48, dtype=torch.bool)
     m[4:20, 4:20] = True
     cast = rp.Cast()
     cast.add("person", 5, m, torch.stack([m & (k >= 3) for k in range(9)]))
     e = rp.RotoPick._preview(img, [("person", m, 5)], [0], 0, [(cast, 0)])
-    assert [v["frame"] for v in e["views"]] == [v["frame"] for v in d["views"]]          # the pictures are written once
+    assert [v["frame"] for v in e["views"]] == files          # the pictures are written once
     assert [v["ids"] is not None for v in e["views"]] == [k >= 3 for k in range(9)] and e["first"] == [3]
 
 
@@ -435,39 +434,6 @@ def test_the_same_person_coming_back_keeps_the_number(rp):
     c.add("person", 0, None, first)
     c.join(0, again)
     assert torch.equal(c.one(0), first | again) and c.seen(0).tolist() == [True, True, False, False, True, True]
-
-
-def test_a_run_stops_until_go(rp, monkeypatch):
-    img, a, b, calls = fake_world(rp, monkeypatch)
-    monkeypatch.setattr(rp, "_blocker", lambda: lambda msg: ("stop", msg))
-    node = rp.RotoPick()
-    run = lambda keep="", **k: node.pick(img, None, None, True, "person", keep, 0, "auto", 0.4, 8, **k)
-    out = run(wait_for_go=True)
-    ui = out["ui"]["rotopick"][0]
-    assert ui["waiting"] is True and ui["names"] == ["person", "person"]        # everybody is shown, also who comes in later
-    assert out["result"] == (("stop", None),) * 3                               # and nothing after this node runs
-    out = run("2", wait_for_go=True, go=True)
-    pick = out["result"][1]["pick"]
-    assert "waiting" not in out["ui"]["rotopick"][0] and not bool((pick & a).any()) and bool((pick & b).any())
-    assert isinstance(run(wait_for_go=False)["result"][1], dict) and isinstance(run()["result"][1], dict)      # as before
-    assert "waiting" not in run(wait_for_go=True, only_find=True)["ui"]["rotopick"][0]
-    assert not rp.waits(False, wait_for_go=True)                                # automatic roto never waits
-
-
-def test_a_pick_is_not_used_on_another_video(rp, monkeypatch):
-    img, a, b, calls = fake_world(rp, monkeypatch)
-    monkeypatch.setattr(rp, "_blocker", lambda: lambda msg: ("stop", msg))
-    node, this = rp.RotoPick(), rp._clip_key(img)[0]
-    run = lambda **k: node.pick(img, None, None, True, "person", "2", 0, "auto", 0.4, 8, **k)
-    assert isinstance(run(wait_for_go=True, go=True, clip=this)["result"][1], dict)            # picked on this one
-    out = run(wait_for_go=True, go=True, clip="another")                                        # Go, but the next video came in
-    ui = out["ui"]["rotopick"][0]
-    assert out["result"] == (("stop", None),) * 3 and ui["waiting"] is True and ui["other"] is True
-    assert ui["chosen"] == [1, 2]                                                               # and nothing of the old pick is left
-    old = "[[0.2,0.6,1,0],[0.1,0.6,1,0]]"                                                       # clicks saved by an older version
-    ui = run(wait_for_go=True, clicks=old, clip="")["ui"]["rotopick"][0]
-    assert ui["other"] is True and ui["names"] == ["person", "person"]
-    assert isinstance(run(wait_for_go=False, clip="another")["result"][1], dict)                # a batch: the same pick for every video
 
 
 def test_a_bag_in_the_hands_is_rotoed_only_when_picked(rp):

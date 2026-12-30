@@ -31,9 +31,6 @@ const CSS = `
 .rta-line button { flex:0 0 auto; padding:5px 12px; border-radius:6px; cursor:pointer; font:inherit; color:#fff; background:#2d5a8a;
                    border:1px solid #4a7fb5; }
 .rta-line .rta-stop { background:#7a2f2f; border-color:#b55; }
-.rta-switch { display:flex; flex:0 0 auto; border-radius:6px; overflow:hidden; border:1px solid rgba(127,127,127,.45); }
-.rta-switch button { border:0; border-radius:0; background:transparent; color:inherit; }
-.rta-switch button.on { background:#2d5a8a; color:#fff; }
 .rta [hidden] { display:none !important; }
 .rta-run { flex:0 0 auto; padding:5px 10px; border-radius:6px; background:#4a3b12; color:#ffd766; max-width:45%;
            white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -42,6 +39,7 @@ const CSS = `
 .rta-pane > * { flex:1 1 auto; min-width:0; width:100% !important; height:100% !important; }
 .rta-pane .rtp-bar, .rta-pane .rtb-bar { padding:8px; gap:6px 10px; font-size:13px; }
 .rta-pane .rtp-bar button, .rta-pane .rtb-bar button { padding:5px 12px; }
+.rta-pane .rtp-more { display:none; }         /* the column on the right has them */
 .rta-pane .rtp-chip { padding:3px 10px; font-size:13px; }
 body.rta-on .pysssss-image-feed { display:none !important; }   /* the review shows the result here; back in the graph */
 .rta-pane .rr-hist { flex:0 0 78px; }        /* the shots reviewed before: always one row in view */
@@ -53,7 +51,7 @@ body.rta-on .pysssss-image-feed { display:none !important; }   /* the review sho
 .rta-col > .rta-adv { order:2; }
 .rta-col [data-testid='app-mode-widget-description'] { height:auto; padding:0 12px 4px; font-size:12px; line-height:1.3; }
 .rta-col [data-testid='app-mode-widget-description'] * { white-space:normal; overflow:visible; }
-.rta-col:not(.rta-open) > .rta-adv { display:none; }
+.rta-col:not(.rta-open) > .rta-adv, .rta-col > .rta-gone { display:none; }
 `;
 
 const el = (tag, cls, text) => {
@@ -80,13 +78,9 @@ function build(panel, cfg) {
     }
     const root = el("div", "rta"), top = el("div", "rta-top"), steps = el("div", "rta-steps"), line = el("div", "rta-line");
     const hint = el("div", "rta-hint"), busy = el("div", "rta-run"), stop = el("button", "rta-stop", "■ Stop"), drop = el("button"), all = el("button");
-    const sw = el("div", "rta-switch"), auto = el("button", null, "Automatic"), mine = el("button", null, "Only what I pick");
-    auto.title = "LTX rotos the main person by itself";
-    mine.title = "Only who or what you click is rotoed";
     stop.title = "Stop the video that is running now. Videos waiting in the queue still run";
     drop.title = "Take everything that is waiting out of the queue. The video that is running now is finished";
-    sw.append(auto, mine);
-    line.append(sw, hint, all, busy, drop, stop);
+    line.append(hint, all, busy, drop, stop);
     top.append(steps);
     root.append(top, line);
     const v = { root, panel, graph: graph(), top, at: -1, steps: [] };
@@ -125,12 +119,7 @@ function build(panel, cfg) {
     v.find = (name) => v.steps.findIndex((s) => s.widget.name === name);
 
     const picker = v.steps.find((s) => s.widget.name === "roto_pick_view");
-    const mode = picker?.node.widgets.find((w) => w.name === "manual_pick");
-    const setMode = (on) => { setWidget(mode, on); v.refresh(); };
-    auto.addEventListener("click", () => setMode(false));
-    mine.addEventListener("click", () => setMode(true));
-    // clicking somebody in the picture means "this one": a click must not be ignored because the switch is on Automatic
-    picker?.pane.addEventListener("click", (e) => { if (e.target.tagName === "CANVAS" && picker.node.rotoPick?.st.data) setMode(true); });
+    const pick = picker?.node.rotoPick;             // what it knows: see roto_pick.js
 
     // videos that are still to do; without "skip done" ComfyUI's own number of runs decides
     const todo = (node) => {
@@ -141,6 +130,7 @@ function build(panel, cfg) {
         return { all: inn.length, left: W("skip_if_zip_exists") ? inn.filter((i) => !i.done).length : 0 };
     };
     all.addEventListener("click", () => {
+        if (pick) return v.go(picker.i);
         const s = v.steps[v.at], n = todo(s.node).left - run.queue;
         if (n > 0) { follow = true; app.queuePrompt(0, n); }
     });
@@ -163,41 +153,34 @@ function build(panel, cfg) {
             if (p.widget.name === "video_batch_preview") {
                 const n = todo(p.node);
                 t = n.all ? `${n.all} video${n.all > 1 ? "s" : ""}${n.left ? `, ${n.left} to do` : ""}` : "add some";
-            } else if (p === picker) {
-                let c = [];
-                try { c = JSON.parse(p.node.widgets.find((w) => w.name === "clicks")?.value || "[]").filter((x) => x[2]); } catch { /* typed by hand */ }
-                const k = String(p.node.widgets.find((w) => w.name === "keep")?.value || "").trim();
-                t = !mode?.value ? "automatic" : c.length ? `${c.length} clicked` : k ? `number ${k}` : "everybody found";
-            } else if (p.widget.name === "preview") t = run.id ? "running" : "during a run";
+            } else if (p === picker && pick) {
+                const c = pick.counts(), at = pick.plan.shot;
+                t = pick.plan.phase === "pick" && at ? `shot ${at.at} of ${at.of}` : c.mine ? `${c.mine} by hand, ${c.auto} automatic` : c.todo ? "all automatic" : "";
+            } else if (p.widget.name === "preview") t = run.id && !(pick && ["mark", "pick", "ready"].includes(pick.plan.phase)) ? "running" : "during a run";
             else t = p.node.vrPlayer?.s?.history?.length ? "results" : "after a run";
             if (p.sub.textContent !== t) p.sub.textContent = t;
         }
         let h = s?.hint || "";
-        if (s === picker) h = !mode?.value ? s.hint_off || h : !picker.node.widgets.find((w) => w.name === "wait_for_go")?.value ? h :
-            "Press Load video or Run, click who to roto in the picture, then press the big green GO button.";
+        if (s === picker) h = "";                     // the panel itself says what to do next
         if (s?.widget.name === "vr_player") {
             const read = run.text || app.nodeOutputs?.[String(cfg.readout)]?.text?.[0];
             if (read) h = read.split("\n").filter((x) => !/^W /.test(x)).join("  ·  ") + (save ? `\nSave folder: ${save}` : "");
         }
-        sw.hidden = s !== picker || !mode;
-        auto.classList.toggle("on", !mode?.value);
-        mine.classList.toggle("on", !!mode?.value);
-        const waits = mode?.value && picker.node.widgets.find((w) => w.name === "wait_for_go")?.value;      // one video at a time
-        const n = s?.widget.name === "video_batch_preview" && !waits ? todo(s.node).left - run.queue : 0;      // not asked for yet
-        if (s?.widget.name === "video_batch_preview" && waits) h += (h ? "\n" : "") + "Run finds the people in the next video and stops at Pick. Nothing is rotoed before you press the green GO button there.";
-        const own = picker && mode?.value && picker.node.widgets.some((w) => (w.name === "clicks" || w.name === "keep") && String(w.value || "").trim());
-        all.title = own ? "Careful: what you picked in one video is used for all of them. The person with that number can be somebody else there"
-            : "Run every video that is not done and not left out, one after the other";
-        if (n > 1 && own) h = "Your pick belongs to one video. With several people in the videos, press Run for one video at a time and pick again.";
+        const now = pick?.plan.now, your = pick && ["mark", "pick", "ready"].includes(pick.plan.phase);     // your: it waits for you
+        if (s?.widget.name === "preview" && now) h = `Roto: ${now.name}. ` + (now.how === "saved" ? "Things you did not pick can still show here. They are cut away at the end." : "Automatic, LTX decides.");
+        // with a Roto Pick everything starts there: click the shots to pick by hand, GO queues and runs all of them
+        const n = s?.widget.name === "video_batch_preview" ? todo(s.node).left - run.queue : 0;
+        all.title = pick ? "Choose which shots you pick by hand, then press GO" : "Run every video that is not done and not left out, one after the other";
         if (hint.textContent !== h) hint.textContent = h;
-        all.hidden = n < (run.queue ? 1 : 2);
-        all.textContent = run.queue ? `+ Queue ${n} more` : `▶ Run all ${n}`;
+        all.hidden = pick ? n < 1 || !!run.queue : n < (run.queue ? 1 : 2);
+        all.textContent = pick ? "Next: Pick ▸" : run.queue ? `+ Queue ${n} more` : `▶ Run all ${n}`;
         const wait = Math.max(run.queue - 1, 0);
         drop.hidden = !wait;
         drop.textContent = `✕ Clear ${wait} waiting`;
         busy.hidden = stop.hidden = !run.id;
         const at = cfg.names?.[run.node] || nodeOf(Number(run.node))?.title || "Working";
-        busy.textContent = busy.title = `${at}${run.step ? " · " + run.step : " …"}`;
+        const text = !your ? `${at}${run.step ? " · " + run.step : " …"}` : pick.plan.phase === "pick" ? "Waiting for your pick" : "Waiting for your GO";
+        if (busy.textContent !== text) busy.textContent = busy.title = text;
     };
 
     // the settings column: the rarely used ones behind one button
@@ -205,10 +188,13 @@ function build(panel, cfg) {
         const col = document.querySelector("[data-testid='linear-widgets']");
         if (!col || !cfg.advanced?.length) return;
         const adv = new Set(cfg.advanced.map(([id, n]) => `:${id}:${encodeURIComponent(n)}`));
+        const gone = new Set(cfg.steps.filter((x) => x.widget === "roto_pick_view").flatMap(({ node }) =>       // from older app files
+            ["find", "keep", "manual_pick", "wait_for_go"].map((n) => `:${node}:${n}`)));
         let any = false;
         for (const it of col.querySelectorAll("[data-widget-key]")) {
             const is = [...adv].some((a) => it.dataset.widgetKey.endsWith(a));
             it.classList.toggle("rta-adv", is);
+            it.classList.toggle("rta-gone", [...gone].some((a) => it.dataset.widgetKey.endsWith(a)));
             any ||= is;
         }
         col.classList.toggle("rta-col", any);
@@ -233,6 +219,7 @@ function build(panel, cfg) {
         v.col?.querySelector(":scope > .rta-more")?.remove();
         v.col?.classList.remove("rta-col", "rta-open");
         v.col?.querySelectorAll(".rta-adv").forEach((e) => e.classList.remove("rta-adv"));
+        v.col?.querySelectorAll(".rta-gone").forEach((e) => e.classList.remove("rta-gone"));
         document.body.classList.remove("rta-on");
         root.remove();
     };
@@ -283,9 +270,15 @@ app.registerExtension({
             const id = rootId(d?.display_node ?? d?.node);
             if (id === String(graph()?.extra?.rototools_app?.readout)) run.text = d.output?.text?.[0] ?? "";
             if (d?.output?.a_frames?.length) goTo("vr_player");
-            if (d?.output?.rotopick?.[0]?.waiting) goTo("roto_pick_view");
         });
         on("kj_preview_override", () => goTo("preview"));
+        // ComfyUI waits for you in the Pick step: always go there, also when you looked at another step before
+        let asked = null;
+        on("rototools.plan", (d) => {
+            const now = ["mark", "pick", "ready"].includes(d.phase) ? "pick" : d.phase;
+            if (now === "pick" && asked !== "pick" && view?.find("roto_pick_view") >= 0) { follow = true; goTo("roto_pick_view"); }
+            asked = now;
+        });
         for (const t of ["execution_success", "execution_error", "execution_interrupted"]) on(t, end);
         // nothing left in the queue: the next run may lead through the steps again
         on("status", (d) => { run.queue = d?.exec_info?.queue_remaining ?? run.queue; if ((d?.exec_info?.queue_remaining ?? 1) === 0) { follow = true; end(); } });
