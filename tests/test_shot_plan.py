@@ -182,3 +182,20 @@ def test_which_workflows_ask(sp):
     pick = lambda **k: {"1": {"class_type": "RotoPick", "inputs": k}}
     assert sp.guided(pick(manual_pick=True, wait_for_go=True)) and not sp.guided(pick(manual_pick=False, wait_for_go=True))
     assert not sp.guided(pick(manual_pick=True)) and not sp.guided(pick(wait_for_go=True, only_find=True)) and not sp.guided(None)
+
+
+def test_go_is_not_forgotten_while_the_first_job_is_slow_to_arrive(sp, tmp_path, shots):
+    """GO on an empty queue: ComfyUI needed more than two seconds to take the first job, and the marking was asked again"""
+    jobs = [0]
+    p = sp.Plan(str(tmp_path / "u"), send=lambda s: None, remaining=lambda: jobs[0])
+    p.go("mark")
+    import time
+    time.sleep(2.6)
+    assert p.marked
+    jobs[0] = 1
+    time.sleep(0.6)
+    shot, how = p.next_shot(shots)
+    assert how == "auto"
+    jobs[0] = 0
+    time.sleep(3)
+    assert p.phase == "idle" and not p.marked

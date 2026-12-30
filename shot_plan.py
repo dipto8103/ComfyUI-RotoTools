@@ -58,6 +58,7 @@ class Plan:
         """a new batch starts with the marking again"""
         with self.lock:
             self.phase, self.marked, self.released, self.round = "idle", False, False, []
+            self.early = False               # GO was pressed before the first job was in the queue
             self.pressed, self.commands, self.tries, self.bad = None, deque(), {}, set()
             self.shot, self.work, self.owed, self.client, self.now = None, None, 0, None, None
 
@@ -115,7 +116,7 @@ class Plan:
                 if self.phase == phase:
                     self.pressed = phase
                 elif phase == "mark" and self.phase == "idle":   # Run was pressed, but the first job is not that far yet
-                    self.marked = True
+                    self.marked = self.early = True
                     self.start_watch()
             self.wake.notify_all()
             self.tell()
@@ -143,6 +144,8 @@ class Plan:
     # ---------------------------------------------------------------- the jobs
     def _gate(self, phase, check):
         with self.wake:
+            if phase == "mark" and self.marked:                  # GO came in at this very moment
+                return
             self.phase, self.pressed, self.shot, self.work, self.now = phase, None, None, None, None
             self.tell()
         while True:
@@ -277,10 +280,10 @@ class Plan:
             time.sleep(0.5)
             with self.lock:
                 if self.remaining():
-                    since = None
+                    since, self.early = None, False
                     continue
                 since = since or time.monotonic()
-                if time.monotonic() - since > (10 if self.owed else 1.5):    # owed jobs are on their way
+                if time.monotonic() - since > (30 if self.early else 10 if self.owed else 1.5):    # those jobs are on their way
                     self.reset()
                     self.editor, self._watcher = None, None
                     self.tell()

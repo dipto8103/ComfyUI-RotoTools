@@ -257,7 +257,7 @@ function setupNode(node) {
             x.t.classList.toggle("saved", saved);
             x.t.classList.toggle("done", it.done);
             x.t.classList.toggle("now", plan.now?.key === it.key);
-            const tag = (it.done ? "✓ done · " : "") + (plan.bad.has(it.key) ? "⚠ could not be opened" : saved ? "✓ saved" : mine ? "I pick" : "automatic");
+            const tag = it.done ? "✓ done" : (plan.bad.has(it.key) ? "⚠ could not be opened" : saved ? "✓ saved" : mine ? "I pick" : "automatic");
             if (x.tag.textContent !== tag) x.tag.textContent = tag;
             x.again.hidden = !saved || locked();
             x.t.hidden = only && !mine || !!text && !it.name.toLowerCase().includes(text);
