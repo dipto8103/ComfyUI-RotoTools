@@ -441,3 +441,25 @@ def test_the_same_run_asks_twice_and_gets_the_same_video(batch, monkeypatch, eps
     job = {"1": {"class_type": "SaveImageSequenceTGA", "inputs": {}}}
     assert {batch.LoadVideoBatchFolders().load(**args, prompt=job, unique_id="7")["result"][1] for _ in range(5)} == {"shot1"}
     assert batch.LoadVideoBatchFolders().load(**args, prompt=dict(job), unique_id="7")["result"][1] == "extra"    # a new run
+
+
+def test_a_new_batch_forgets_what_was_stopped_in_an_earlier_one(batch, monkeypatch, eps, tmp_path):
+    """a shot picked by hand that was stopped in the last batch must not wait behind the automatic ones"""
+    sp = batch.shot_plan
+    plan = sp.Plan(str(tmp_path / "user"), send=lambda s: None, remaining=lambda: 1, watch=False)
+    monkeypatch.setattr(sp, "_PLAN", plan)
+    monkeypatch.setattr(sp, "check_stopped", lambda: plan.go(plan.phase) if plan.pressed is None else None)
+    groups, items, _ = batch.scan_batch(str(eps / "x" / "ep93"), "mp4,mov", True, output_folder=str(tmp_path / "out"))
+    mine = items[-1]
+    key = sp.key_of(mine["path"])
+    plan.marks[key], plan.picks[key] = True, sp._sig(key)
+    os.makedirs(os.path.dirname(plan.file_of(key)))
+    open(plan.file_of(key), "wb").close()
+
+    def nxt():
+        k, _, how = batch.next_with_plan(groups, items, str(tmp_path / "out"), set(), {})
+        return items[k]["name"], how
+    assert nxt() == (mine["name"], "saved")
+    assert nxt()[1] == "auto"                    # failed in this batch: after the others
+    plan.reset()                                 # the queue ran empty: the batch is over
+    assert nxt() == (mine["name"], "saved")

@@ -13,7 +13,7 @@ MAJOR = breaking change (renamed/removed node or input), MINOR = new node or bac
 - **Automatic shots skip SAM completely**: LTX alone decides.
 - **Roto Pick**: *Load video*, *Find*, the numbers and the *Wait for Go* switch are gone from the node. The old inputs still work from a script with `wait_for_go` off.
 - **App Mode view**: the same grid and picker as in the graph; the *Automatic / Only what I pick* switch is gone, because this is now chosen per shot.
-- **Load Video Batch**: a video that fails is tried again after all others, not at once.
+- **Load Video Batch**: a video that fails is tried again after all others, not at once. A new batch starts fresh: a video that was stopped in an earlier batch is not put at the end or passed over.
 ### Fixed
 - A batch count above 1 did not run as a batch with a manual pick, and GO started the roto instead of going on to the next video.
 - **Roto Pick**: Go left out things that were only found on a later frame, although the preview showed them with a number.

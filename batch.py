@@ -471,6 +471,8 @@ def next_without_zip(groups, items, output_folder, out_of=(), count=True):
 
 def next_with_plan(groups, items, output_folder, out_of, prompt):
     """(index or None, counts, "edit" / "saved" / "auto"): the person's own picks first, see shot_plan.py"""
+    if shot_plan.plan().phase == "idle":     # a new batch: a shot that was stopped in an earlier one is not a failed one
+        reset_attempts()
     left, counts = left_to_do(groups, items, output_folder, out_of)
     if not left:
         return None, counts, None
