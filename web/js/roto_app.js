@@ -156,7 +156,7 @@ function build(panel, cfg) {
             } else if (p === picker && pick) {
                 const c = pick.counts(), at = pick.plan.shot;
                 t = pick.plan.phase === "pick" && at ? `shot ${at.at} of ${at.of}` : c.mine ? `${c.mine} by hand, ${c.auto} automatic` : c.todo ? "all automatic" : "";
-            } else if (p.widget.name === "preview") t = run.id ? "running" : "during a run";
+            } else if (p.widget.name === "preview") t = run.id && !(pick && ["mark", "pick", "ready"].includes(pick.plan.phase)) ? "running" : "during a run";
             else t = p.node.vrPlayer?.s?.history?.length ? "results" : "after a run";
             if (p.sub.textContent !== t) p.sub.textContent = t;
         }
@@ -166,6 +166,8 @@ function build(panel, cfg) {
             const read = run.text || app.nodeOutputs?.[String(cfg.readout)]?.text?.[0];
             if (read) h = read.split("\n").filter((x) => !/^W /.test(x)).join("  ·  ") + (save ? `\nSave folder: ${save}` : "");
         }
+        const now = pick?.plan.now, your = pick && ["mark", "pick", "ready"].includes(pick.plan.phase);     // your: it waits for you
+        if (s?.widget.name === "preview" && now) h = `Roto: ${now.name}. ` + (now.how === "saved" ? "Things you did not pick can still show here. They are cut away at the end." : "Automatic, LTX decides.");
         // with a Roto Pick everything starts there: click the shots to pick by hand, GO queues and runs all of them
         const n = s?.widget.name === "video_batch_preview" ? todo(s.node).left - run.queue : 0;
         all.title = pick ? "Choose which shots you pick by hand, then press GO" : "Run every video that is not done and not left out, one after the other";
@@ -177,7 +179,8 @@ function build(panel, cfg) {
         drop.textContent = `✕ Clear ${wait} waiting`;
         busy.hidden = stop.hidden = !run.id;
         const at = cfg.names?.[run.node] || nodeOf(Number(run.node))?.title || "Working";
-        busy.textContent = busy.title = `${at}${run.step ? " · " + run.step : " …"}`;
+        const text = !your ? `${at}${run.step ? " · " + run.step : " …"}` : pick.plan.phase === "pick" ? "Waiting for your pick" : "Waiting for your GO";
+        if (busy.textContent !== text) busy.textContent = busy.title = text;
     };
 
     // the settings column: the rarely used ones behind one button

@@ -456,7 +456,7 @@ function setupNode(node) {
                 s.direct ? "▶ GO: roto this" : left > 0 ? `▶ GO: save ${s.at}/${s.of} and show the next` : `▶ GO: save ${s.at}/${s.of}, the last one`, !!e && have && !st.sent];
         }
         if (p === "ready") return ["Thanks, all your manual shots are saved.", `Press GO: ${order}.`, "▶ GO: start the roto", true];
-        if (p === "run") return [plan.now ? `Roto: ${plan.now.name}` : "Roto is running", (plan.now ? (plan.now.how === "saved" ? "With your pick. " : "Automatic, LTX decides. ") : "") +
+        if (p === "run") return [plan.now ? `Roto: ${plan.now.name}` : "Roto is running", (plan.now ? (plan.now.how === "saved" ? "With your pick. The live preview can still show other things: they are cut away at the end. " : "Automatic, LTX decides. ") : "") +
             (n.batch ? `${n.todo} still to do.` : ""), "Roto is running", false];
         if (!n.batch) return ["Press Run to open the video here.", "", "▶ GO", false];
         if (!n.all) return ["No shots yet.", "Add folders in the Load Video Batch node.", "▶ GO", false];
