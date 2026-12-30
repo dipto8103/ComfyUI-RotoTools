@@ -77,17 +77,25 @@ A **preview-only** review player for checking roto work, based on [ComfyUI-KM-Vi
 ### Roto Pick (SAM 3.1)  — `image/roto`
 LTX alpha-gen rotos whatever it reads as the main subject. With this node **you** choose: one person out of a group, only the hair, a tattoo, the sky. SAM 3.1 finds and follows the pick; LTX is shown the real picture with everything else that could be rotoed painted away, and draws the soft edges.
 
-**Pick a person on any frame**
-1. Press **🎞 Load video**: every frame of the shot, without running SAM.
-2. Move frame by frame: slider, **◀ ▶** or the arrow keys (Shift = 10 frames).
-3. **Click the person**, also somebody who only comes in halfway. Click more people if you want more; click a mark again to take it back.
-4. Press the big green **▶ GO** button above the picture. They are followed from that frame **back to the start and on to the end**, and the roto starts.
+**Many shots, one Run** (with *Load Video Batch* in the workflow)
+1. Add the folders in *Load Video Batch*. All shots show up in Roto Pick as a grid; hover one to play it.
+2. Every shot is **automatic** to begin with: LTX rotos it by itself and SAM is not even loaded. **Click a shot** to change it to **I pick**.
+3. Press Run once with the number of shots as ComfyUI's batch count, or just press the green **▶ GO**: it queues all shots that are still to do, also more than ComfyUI's batch count allows.
+4. The shots you pick yourself are shown first, one by one. GO **saves** the pick and shows the next one (1/4, 2/4, ...). Nothing is rotoed yet.
+5. When they are all saved, press GO once more. The roto runs without stopping: your shots first, then the automatic ones.
 
-**Wait for Go** (on by default): ComfyUI's own Run finds the people in the video, shows them on the node and stops there. Nothing is rotoed until you press Go. Switch it off for a big batch that uses the same words for every video: Run then rotos straight away.
+**Picking in a shot**
+- **+ Add**, then click a person or thing: it is found and coloured at once, and followed through the whole shot while you go on. **− Remove**, then click something coloured to take it out.
+- **Only a part**: add just a hat, or cut a bag out of a person. A name works too: type `hair` or `red car` and press Enter.
+- Move with the slider or the arrow keys (Shift = 10 frames) and add or remove on any frame, also somebody who only comes in halfway. **Undo** is Ctrl+Z; A and R switch between Add and Remove.
+- **Make it automatic**: no pick in this shot after all.
+- Picks are kept in ComfyUI's user folder (`rototools`), also after a restart. **✎ pick again** on a shot throws its pick away. When the video file changes, its pick is asked for again.
 
-**Or let it find everything first**: type what to look for in `find` (`person`, `hair`, `face, necklace`, `tattoo`, `red car`, `sky`, `floor`) and press **🔍 Find**. Everything found in the whole clip gets a number and a colour. Click to pick or leave out; nothing clicked = everything found. Shift-click = only the exact thing under the mouse (a hat, not the whole person). Alt-click = "not this bit".
+**One clip** (any other video loader): Run opens the clip in Roto Pick; GO starts its roto.
 
-`manual_pick` off = the clip passes through untouched: automatic roto, as before.
+**More settings** on the node: `kind`, `confidence`, `hide_margin`, `also_hide`.
+
+**From a script** (no browser to pick in): set `wait_for_go` off. Then `find`, `keep` and `clicks` decide for every shot, as in the versions before 0.8.0, and `manual_pick` off means automatic.
 
 **Connecting it** (in an LTX alpha-gen workflow)
 - `images`: the clip as LTX would get it (after padding). `sam_model` and `sam_clip`: *Load Checkpoint* with a SAM 3.1 checkpoint.
@@ -97,7 +105,6 @@ LTX alpha-gen rotos whatever it reads as the main subject. With this node **you*
 
 **Limits**
 - One shot per clip. After a cut a person can get lost or mixed up; the node warns when it sees a cut.
-- In a batch the same words, numbers and clicks are used for every shot.
 - Skies are not always complete, and clothes behind confetti or heavy clutter can fail.
 - Finding and following takes time on top of the LTX render.
 
@@ -120,9 +127,9 @@ Long shots in one Run. LTX gets slow and runs out of memory on long clips, so Sp
 
 **Good to know**
 - `overlap`: neighbouring parts share this many frames (plus one); the matte is blended there, so the edge does not jump.
-- With Roto Pick, the person is followed through the whole shot before it is cut, so every part rotos the same person. With the pick switched off, LTX decides for each part on its own and may decide differently.
+- With Roto Pick, the person is followed through the whole shot before it is cut, so every part rotos the same person. In an automatic shot LTX decides for each part on its own and may decide differently.
 - A shot three times as long takes about three times as long. The whole shot is still in memory while it runs.
-- When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run (or Go) again with the same settings and it goes on from there.
+- When a run fails or is stopped, the finished parts are kept until ComfyUI is closed: press Run again with the same settings and it goes on from there.
 - If Windows runs out of memory, start ComfyUI with `--disable-pinned-memory` and close other big programs.
 
 ## App Mode
@@ -133,7 +140,7 @@ can ask for them in the large middle, as steps. Add this to `extra` in the workf
 "rototools_app": {
   "steps": [
     { "title": "Videos", "node": 133, "widget": "video_batch_preview", "hint": "Drop videos or folders here." },
-    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Click who to roto, then press the green GO button.", "hint_off": "Just press Run." },
+    { "title": "Pick",   "node": 141, "widget": "roto_pick_view",      "hint": "Choose shots, pick, GO." },
     { "title": "Live",   "node": 110, "widget": "preview",             "hint": "The roto while it is being made." },
     { "title": "Review", "node": 134, "widget": "vr_player",           "hint": "Drag the line to compare." }
   ],

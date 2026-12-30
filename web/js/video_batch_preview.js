@@ -148,6 +148,7 @@ function setupNode(node) {
     scroll.appendChild(grid);
     root.append(bar, status, scroll);
 
+    const changed = () => document.dispatchEvent(new CustomEvent("rototools-batch"));      // Roto Pick shows the same videos
     const state = { data: null, sig: "", tiles: [], heads: [], current: -1, timer: null, seq: 0 };
 
     // ---- excluded videos: kept in the hidden "excluded" widget (one path per line), saved with the workflow
@@ -326,6 +327,7 @@ function setupNode(node) {
                 t.classList.toggle("ex", ex.has(t._key));
             });
             updateHeads(data, ex);
+            changed();
             return;
         }
         state.sig = sig;
@@ -366,6 +368,7 @@ function setupNode(node) {
         });
         updateHeads(data, ex);
         markCurrent(state.current);
+        changed();
     }
 
     async function scan() {
@@ -382,6 +385,7 @@ function setupNode(node) {
             grid.textContent = "";
             inv.disabled = true;
             info.textContent = "Add folders, drop videos here, or paste paths in batch_folder";
+            changed();
             return;
         }
         info.textContent = "Scanning…";

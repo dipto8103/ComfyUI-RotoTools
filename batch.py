@@ -20,6 +20,11 @@ import re
 
 import folder_paths
 
+if __package__:
+    from . import shot_plan
+else:
+    import shot_plan
+
 DEFAULT_EXTS = "mp4,mov,mkv,avi,webm,m4v"
 
 
@@ -350,7 +355,11 @@ class LoadVideoBatchFolders:
             if prompt is not None and _RUN.get("prompt") is prompt and _RUN.get("node") == unique_id and _RUN["index"] < total:
                 k, counts = _RUN["index"], None     # ComfyUI forgot the result (low memory) and asks again: the same video
             else:
-                k, counts = next_without_zip(groups, items, output_folder, out_of, count=not look)
+                if shot_plan.guided(prompt):
+                    k, counts, how = next_with_plan(groups, items, output_folder, out_of, prompt)
+                    look = how == "edit"
+                else:
+                    k, counts = next_without_zip(groups, items, output_folder, out_of, count=not look)
                 _RUN.update(prompt=prompt, node=unique_id, index=total if k is None else k)
             if k is None:
                 return skip("nothing left to do: all %d videos are done or left out (%s)" % (total, counts["text"]),
@@ -361,6 +370,9 @@ class LoadVideoBatchFolders:
                 return skip("index %d is past the last video (%d videos). Nothing to do." % (k, total))
             if os.path.normcase(items[k]["path"]) in out_of:
                 return skip("%d/%d is excluded: %s" % (k + 1, total, items[k]["rel"]))
+            if shot_plan.guided(prompt):         # redoing one video: with its saved pick, else LTX decides
+                key = shot_plan.key_of(items[k]["path"])
+                shot_plan.give(prompt, {"key": key, "name": items[k]["name"]}, "saved" if shot_plan.plan().is_saved(key) else "auto")
         index = k
         it = items[index]
         group = groups[it["group"]]
@@ -374,7 +386,7 @@ class LoadVideoBatchFolders:
             claim_single(zfolder, it["name"], it["path"])  # and this zip name to this video
         where = label or "single video"
         msg = "%d / %d   %s \\ %s" % (index + 1, total, where, it["rel"])
-        log("%s: %s   (%s)" % ("find" if look else "run", msg, "next without a zip: " + counts["text"] if counts else "index mode"))
+        log("%s: %s   (%s)" % ("pick" if look else "run", msg, "next without a zip: " + counts["text"] if counts else "index mode"))
         shot_label = "%s / %s" % (label or "single", it["name"])   # unique: labels and names are made unique
         return {"ui": {"rototools_index": [index], "rototools_status": [msg]},
                 "result": (_make_video(it["path"]), it["name"], it["path"], index, total, zfolder, shot_label)}
@@ -382,7 +394,7 @@ class LoadVideoBatchFolders:
 
 # ---------------------------------------------------------------- picking the next video
 # Each run takes the first video that has no zip yet. A video that was started but still has no zip when the
-# next run comes (that run failed or was cancelled) is tried once more; after a second try it is passed over
+# next run comes (that run failed or was cancelled) is tried once more, after all the others; then it is passed over
 # until ComfyUI restarts or the list is cleared, so one broken video cannot use up the whole queue.
 _RUN = {}             # the video given out in the run that is going on
 _STARTS = {}          # normcase'd path -> times this video was started in this session
@@ -403,21 +415,15 @@ def reset_attempts():
 
 
 def only_looking(prompt):
-    """True for the jobs that show the next shot and do not roto it: Roto Pick's Load video and Find buttons, and a run that
-    stops at Roto Pick until Go is pressed"""
-    def stops(x):
-        return x.get("only_find") is True or (x.get("manual_pick") is not False and x.get("wait_for_go") is True
-                                              and x.get("go") is not True)
-    return any(n.get("class_type") == "RotoPickFrames" or
-               n.get("class_type") == "RotoPick" and stops(n.get("inputs") or {})
+    """True for a job that only shows what Roto Pick finds and does not roto it"""
+    return any(n.get("class_type") == "RotoPick" and (n.get("inputs") or {}).get("only_find") is True
                for n in (prompt or {}).values() if isinstance(n, dict))
 
 
-def next_without_zip(groups, items, output_folder, out_of=(), count=True):
-    """(index of the next video to process or None, counts). Records that the chosen video was started (count)."""
-    done = excl = broken = left = 0
-    pick = None
-    folders = {}
+def left_to_do(groups, items, output_folder, out_of=()):
+    """([index of every video without a zip that is worth a try], counts)"""
+    done = excl = broken = 0
+    left, folders = [], {}
     for k, it in enumerate(items):
         key = os.path.normcase(it["path"])
         if key in out_of:
@@ -437,17 +443,46 @@ def next_without_zip(groups, items, output_folder, out_of=(), count=True):
                 log("%s failed twice (still no zip): passing over it. It is tried again after a ComfyUI restart "
                     "or Clear on the node." % it["path"])
             continue
-        left += 1
-        if pick is None:
-            pick = k
-    text = "%d left, %d done, %d excluded%s" % (left, done, excl, ", %d failed twice" % broken if broken else "")
-    if pick is not None and count:
-        key = os.path.normcase(items[pick]["path"])
-        if _STARTS.get(key):
-            log("retrying %s: the previous run of it left no zip (failed or cancelled)" % items[pick]["path"])
-        _STARTS[key] = _STARTS.get(key, 0) + 1
-    return pick, {"done": done, "excluded": excl, "broken": broken, "left": left, "text": text}
+        left.append(k)
+    text = "%d left, %d done, %d excluded%s" % (len(left), done, excl, ", %d failed twice" % broken if broken else "")
+    return left, {"done": done, "excluded": excl, "broken": broken, "left": len(left), "text": text}
 
+
+def tries_of(it):
+    return _STARTS.get(os.path.normcase(it["path"]), 0)
+
+
+def _started(it):
+    key = os.path.normcase(it["path"])
+    if _STARTS.get(key):
+        log("retrying %s: the previous run of it left no zip (failed or cancelled)" % it["path"])
+    _STARTS[key] = _STARTS.get(key, 0) + 1
+
+
+def next_without_zip(groups, items, output_folder, out_of=(), count=True):
+    """(index of the next video to process or None, counts). Records that the chosen video was started (count). A video that
+    failed is tried again after all the others, so it never takes the place of one that was not tried yet."""
+    left, counts = left_to_do(groups, items, output_folder, out_of)
+    pick = min(left, key=lambda k: (tries_of(items[k]), k), default=None)
+    if pick is not None and count:
+        _started(items[pick])
+    return pick, counts
+
+
+def next_with_plan(groups, items, output_folder, out_of, prompt):
+    """(index or None, counts, "edit" / "saved" / "auto"): the person's own picks first, see shot_plan.py"""
+    left, counts = left_to_do(groups, items, output_folder, out_of)
+    if not left:
+        return None, counts, None
+    todo = [{"i": k, "path": items[k]["path"], "name": items[k]["name"], "label": groups[items[k]["group"]]["label"],
+             "tries": tries_of(items[k])} for k in left]
+    shot, how = shot_plan.plan().next_shot(todo, shot_plan.check_stopped, shot_plan.client_id())
+    if shot is None:
+        return None, counts, None
+    if how != "edit":
+        _started(items[shot["i"]])
+    shot_plan.give(prompt, shot, how)
+    return shot["i"], counts, how
 
 
 NODE_CLASS_MAPPINGS = {"LoadVideoBatchFolders": LoadVideoBatchFolders}

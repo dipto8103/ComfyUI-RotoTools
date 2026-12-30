@@ -367,7 +367,9 @@ def test_failed_video_is_retried_once_then_passed_over(batch, monkeypatch, eps, 
     out = tmp_path / "out"
     text = str(eps / "x" / "ep94")
     names = [run(batch, monkeypatch, text, output_folder=str(out))[0][1] for _ in range(3)]
-    assert names == ["shot1", "shot1", "shot2"]                              # still no zip after 2 tries: passed over
+    assert names == ["shot1", "shot2", "shot1"]                              # tried again, but after the others
+    run(batch, monkeypatch, text, output_folder=str(out))
+    run(batch, monkeypatch, text, output_folder=str(out))
     assert "failed twice" in capsys.readouterr().out
     zip_for(out, "ep94", "shot2")
     res, B = run(batch, monkeypatch, text, output_folder=str(out))
@@ -421,22 +423,14 @@ def test_inverse_selection_runs_only_the_kept_videos(batch, monkeypatch, tmp_pat
     assert res[1] == "shot001"
 
 
-def test_find_button_shows_the_next_shot_without_counting_as_a_try(batch, monkeypatch, eps, tmp_path):
+def test_only_looking_does_not_count_as_a_try(batch, monkeypatch, eps, tmp_path):
     monkeypatch.setattr(batch, "_make_video", lambda p: p)
     out = tmp_path / "out"
     args = dict(batch_folder=str(eps / "x" / "ep93"), index=0, skip_if_zip_exists=True, output_folder=str(out),
                 extensions=batch.DEFAULT_EXTS, recursive=True)
     find = {"1": {"class_type": "RotoPick", "inputs": {"only_find": True}}}
-    seen = {batch.LoadVideoBatchFolders().load(**args, prompt=find)["result"][1] for _ in range(5)}
-    load = {"1": {"class_type": "RotoPickFrames", "inputs": {"images": ["2", 0]}}}
-    seen |= {batch.LoadVideoBatchFolders().load(**args, prompt=load)["result"][1] for _ in range(5)}
-    assert seen == {"shot1"} and not out.exists()            # five looks: same shot, nothing written or claimed
-    wait = {"1": {"class_type": "RotoPick", "inputs": {"manual_pick": True, "only_find": False, "wait_for_go": True, "go": False}}}
-    assert {batch.LoadVideoBatchFolders().load(**args, prompt=dict(wait))["result"][1] for _ in range(5)} == {"shot1"} and not out.exists()
-    assert not batch.only_looking({"1": {"class_type": "RotoPick", "inputs": {"manual_pick": False, "wait_for_go": True}}})
-    run = {"1": {"class_type": "RotoPick", "inputs": {"manual_pick": True, "wait_for_go": True, "go": True}}}
-    names = [batch.LoadVideoBatchFolders().load(**args, prompt=dict(run))["result"][1] for _ in range(3)]
-    assert names[:2] == ["shot1", "shot1"] and names[2] != "shot1"       # real runs still count
+    assert {batch.LoadVideoBatchFolders().load(**args, prompt=dict(find))["result"][1] for _ in range(5)} == {"shot1"}
+    assert not out.exists()                                  # five looks: same shot, nothing written or claimed
 
 
 def test_the_same_run_asks_twice_and_gets_the_same_video(batch, monkeypatch, eps, tmp_path):
@@ -446,4 +440,4 @@ def test_the_same_run_asks_twice_and_gets_the_same_video(batch, monkeypatch, eps
                 extensions=batch.DEFAULT_EXTS, recursive=True)
     job = {"1": {"class_type": "SaveImageSequenceTGA", "inputs": {}}}
     assert {batch.LoadVideoBatchFolders().load(**args, prompt=job, unique_id="7")["result"][1] for _ in range(5)} == {"shot1"}
-    assert batch.LoadVideoBatchFolders().load(**args, prompt=dict(job), unique_id="7")["result"][1] == "shot1"
+    assert batch.LoadVideoBatchFolders().load(**args, prompt=dict(job), unique_id="7")["result"][1] == "extra"    # a new run

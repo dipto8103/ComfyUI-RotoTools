@@ -3,9 +3,20 @@
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/):
 MAJOR = breaking change (renamed/removed node or input), MINOR = new node or backward-compatible feature, PATCH = bug fix.
 
-## [0.7.2] - 2026-12-26
+## [0.8.0] - 2026-12-30
+### Added
+- **Roto Pick** shows all shots of *Load Video Batch* in a grid. Click the ones you want to pick by hand; all others are automatic. One Run (or GO) is enough for the whole batch: shots to pick are shown first, one by one, GO saves each and shows the next, and then everything is rotoed without stopping, your shots first.
+- **Roto Pick**: live **+ Add** and **− Remove**. A click finds the thing and colours it at once, and it is followed through the shot in the background. *Only a part*, a word box, undo, and *Make it automatic*.
+- Picks are saved per video in ComfyUI's user folder and survive a restart.
+- GO queues all shots by itself, also more than ComfyUI's batch count allows.
+### Changed
+- **Automatic shots skip SAM completely**: LTX alone decides.
+- **Roto Pick**: *Load video*, *Find*, the numbers and the *Wait for Go* switch are gone from the node. The old inputs still work from a script with `wait_for_go` off.
+- **App Mode view**: the same grid and picker as in the graph; the *Automatic / Only what I pick* switch is gone, because this is now chosen per shot.
+- **Load Video Batch**: a video that fails is tried again after all others, not at once.
 ### Fixed
-- **Roto Pick**: with everything picked, Go left out things that were only found on a later frame, although the preview showed them with a number.
+- A batch count above 1 did not run as a batch with a manual pick, and GO started the roto instead of going on to the next video.
+- **Roto Pick**: Go left out things that were only found on a later frame, although the preview showed them with a number.
 
 ## [0.7.1] - 2026-12-26
 ### Changed

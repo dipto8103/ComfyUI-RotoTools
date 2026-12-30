@@ -20,6 +20,11 @@ import torch.nn.functional as F
 
 import folder_paths
 
+if __package__:
+    from .shot_plan import asks, given, plan
+else:
+    from shot_plan import asks, given, plan
+
 WHOLE, PART, SURFACE = "whole person / thing", "part (hair, face, clothes, tattoo)", "surface (sky, floor, wall)"
 KINDS = ["auto", WHOLE, PART, SURFACE]
 SURFACE_WORDS = ("sky", "floor", "ground", "wall", "road", "street", "grass", "sand", "water", "sea", "snow", "ceiling",
@@ -988,8 +993,8 @@ class RotoPick:
         return {
             "required": {
                 "images": ("IMAGE", {"tooltip": "The clip as LTX would get it (padded)."}),
-                "sam_model": ("MODEL", {"tooltip": "SAM 3.1 from Load Checkpoint."}),
-                "sam_clip": ("CLIP", {"tooltip": "The CLIP of the same SAM 3.1 checkpoint."}),
+                "sam_model": ("MODEL", {"lazy": True, "tooltip": "SAM 3.1 from Load Checkpoint."}),
+                "sam_clip": ("CLIP", {"lazy": True, "tooltip": "The CLIP of the same SAM 3.1 checkpoint."}),
                 "manual_pick": ("BOOLEAN", {"default": True, "label_on": "ON: roto what I pick", "label_off": "OFF: automatic",
                                             "tooltip": "Off: the clip passes through untouched and LTX decides, as before."}),
                 "find": ("STRING", {"default": "person", "tooltip": "What to look for, in plain English. Several with commas: "
@@ -1013,33 +1018,77 @@ class RotoPick:
             "optional": {
                 "also_hide": ("STRING", {"default": "", "tooltip": "Other things LTX must not roto, by name (horse, umbrella). "
                                                                    "People you did not pick are always hidden."}),
-                # filled by clicks in the preview: [[x, y, 1 or 0, frame, fresh, exact], ...] in 0..1; hidden on the node.
-                # fresh: 1 = roto only what was clicked (nothing was searched yet), 2 = this one too
+                # for workflows run without the panel: [[x, y, 1 or 0, frame, fresh, exact], ...] in 0..1.
+                # fresh: 1 = roto only what was clicked, 2 = this one too
                 "clicks": ("STRING", {"default": ""}),
-                # set by the Find button only: show what is there, then stop
                 "only_find": ("BOOLEAN", {"default": False}),
-                # the tick box on the panel. On: a run stops here until Go is pressed
+                # on: the person picks in the panel (shot_plan.py, live_pick.py). Off: the words, numbers and clicks above
+                # count for every video and nothing waits, for workflows run by a script
                 "wait_for_go": ("BOOLEAN", {"default": True}),
-                # true only in the job that the Go button queues
+                # not used any more; they keep the values of older workflows in place
                 "go": ("BOOLEAN", {"default": False}),
-                # the video that keep and clicks were picked on (see _clip_key): they are not used on another one
                 "clip": ("STRING", {"default": ""}),
             },
-            "hidden": {"unique_id": "UNIQUE_ID"},
+            "hidden": {"prompt": "PROMPT"},
         }
 
-    def pick(self, images, sam_model, sam_clip, manual_pick, find, keep, pick_frame, kind, confidence, hide_margin,
-             also_hide="", clicks="", only_find=False, wait_for_go=False, go=False, clip=None, unique_id=None):
+    def check_lazy_status(self, sam_model=None, sam_clip=None, manual_pick=True, wait_for_go=False, only_find=False, prompt=None, **_):
+        """an automatic shot goes straight to LTX: SAM is not even loaded for it"""
+        if not manual_pick or asks(manual_pick, wait_for_go, only_find) and given(prompt)[1] == "auto":
+            return []
+        return [k for k, v in (("sam_model", sam_model), ("sam_clip", sam_clip)) if v is None]
+
+    def _live(self, images, sam_model, sam_clip, kind, confidence, hide_margin, also_hide, prompt):
+        """the person picks in the panel. A shot of the batch is shown in a job of its own that ends with GO, and rotoed in
+        a later one with what was saved; a video that is loaded in another way is picked and rotoed in one go"""
+        shot, how = given(prompt)
         n, h, w = images.shape[:3]
+        through = {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((1, h, w)).expand(n, h, w))}
+        if how == "auto":
+            return through
+        from_live, p = _live_pick(), plan()
+        sam_model, clip = _loaded(sam_model), _clip_key(images)[0]
+        picker = from_live.Picker(images, sam_model, sam_clip, also_hide, confidence)
+        key = shot["key"] if shot else "video:" + clip
+        if how != "saved":
+            if not shot:
+                p.show_single(key, "this video")
+            end = from_live.Editor(p, picker, images).run()
+            if end == "go" and shot:
+                picker.save(p.file_of(key), clip)
+            p.closed(end == "go", single=not shot)
+            print("[RotoPick] %s: %s" % (shot["name"] if shot else "this video", "%d things picked" % sum(t.pick for t in picker.things)
+                                         if end == "go" else "automatic"))
+            if shot:
+                return {"ui": {"rotopick": [{"saved": True}]}, "result": (_blocker()(None),) * 3}
+            if end != "go":
+                return through
+        else:
+            picker.load(p.file_of(key), clip)
+        t0 = time.time()
+        pick, hide, kind, words = picker.masks(kind)
+        out = self._for_ltx(images, pick, hide, kind, words, hide_margin)
+        print("[RotoPick] roto of %d picked, %d hidden | %s | %.0f s" % (sum(t.pick for t in picker.things),
+              sum(not t.pick for t in picker.things), kind, time.time() - t0))
+        return {"ui": {"rotopick": [{"kind": kind}]}, "result": out}
+
+    def _for_ltx(self, images, p, q, kind, words, hide_margin):
+        n, h, w = images.shape[:3]
+        loose = kind == PART and self._has_gaps(words)
+        if kind == PART and not loose:
+            p = close_holes(p)
+        pick, hide = drop_specks(p), q & ~p
+        px = h / 544.0
+        view = images if kind == SURFACE else build_view(images, pick, hide, round(hide_margin * px))
+        return view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, room(n, h, w).copy_(pick)
+
+    def pick(self, images, sam_model, sam_clip, manual_pick, find, keep, pick_frame, kind, confidence, hide_margin,
+             also_hide="", clicks="", only_find=False, wait_for_go=False, go=False, clip=None, prompt=None):
+        n, h, w = images.shape[:3]
+        if asks(manual_pick, wait_for_go, only_find):
+            return self._live(images, sam_model, sam_clip, kind, confidence, hide_margin, also_hide, prompt)
         if not manual_pick:
             return {"ui": {"rotopick": [{"off": True}]}, "result": (images, None, torch.zeros((n, h, w)))}
-        other = wait_for_go and self._other_clip(images, clip, clicks)
-        if other:                                # the next video came in: start clean, and ask again also when Go was pressed
-            if keep or clicks:
-                print("[RotoPick] this is another video than the one you picked on: the old numbers and clicks are not used")
-            keep, clicks, go = "", "", False
-        waiting = waits(manual_pick, only_find, wait_for_go, go)
-        only_find = only_find or waiting         # show who is there, and nothing after this node runs
         t0, sam_id = time.time(), id(getattr(sam_model, "model", sam_model))
         sam_model = _loaded(sam_model)
         # somebody was clicked on a frame before anything was searched: start there, everybody on it is followed in one go
@@ -1076,8 +1125,7 @@ class RotoPick:
         # ---- the whole clip: who else comes in? (without `keep` and clicks everything called so is picked on every
         # frame anyway; only a part, which stays on its person, has to know about new people)
         cast, key = None, _clip_key(images, find, also_hide, kind, confidence, at, sam_id)
-        # Go rotos what the preview showed, so it needs the same list: a thing only found on a later frame was dropped without it
-        need = bool(only_find or go or wanted or points or not items)
+        need = bool(only_find or wanted or points or not items)
         if parts and not need:
             need = _SEEN.get("key") == key or more_people(sam_model, sam_clip, images, len(people))
         if need and n > 1 and not surface:
@@ -1142,12 +1190,6 @@ class RotoPick:
         if only_find:
             print("[RotoPick] %s | found %d%s | %.1f s" % (find, len(shown), "" if cast is None else ", %d of them come in later or "
                   "were found on another frame" % sum(a != at for _, _, a in shown), time.time() - t0))
-            ui["other"] = other
-            if waiting:
-                ui["waiting"] = True
-                print("[RotoPick] waiting for your pick: choose on the node, then press Go")
-                stop = _blocker()
-                return {"ui": {"rotopick": [ui]}, "result": (stop(None),) * 3}
             return {"ui": {"rotopick": [ui]}, "result": (images, None, torch.zeros((n, h, w)))}
         if not chosen:
             print("[RotoPick] nothing to roto: '%s' found %d, keep = '%s'" % (find, len(shown), keep))
@@ -1171,27 +1213,11 @@ class RotoPick:
                       fine, kind == WHOLE, tracks, [] if kind == SURFACE else ["person"] + split_terms(also_hide))
         del tracks
         t2 = time.time()
-        loose = kind == PART and self._has_gaps([shown[i][0] or "" for i in chosen])
-        if kind == PART and not loose:
-            p = close_holes(p)
-        pick, hide = p, q & ~p
-        pick = drop_specks(pick)
-        t3 = time.time()
-        px = h / 544.0
-        view = images if kind == SURFACE else build_view(images, pick, hide, round(hide_margin * px))
-        print("[RotoPick] %s | found %d, roto %s | %s | find %.0f s, follow %.0f s, owners %.0f s, view %.0f s" % (
-            find, len(shown), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, t3 - t2, time.time() - t3))
+        out = self._for_ltx(images, p, q, kind, [shown[i][0] or "" for i in chosen], hide_margin)
+        print("[RotoPick] %s | found %d, roto %s | %s | find %.0f s, follow %.0f s, view %.0f s" % (
+            find, len(shown), ",".join(str(i + 1) for i in chosen), kind, t1 - t0, t2 - t1, time.time() - t2))
         ui["kind"] = kind
-        return {"ui": {"rotopick": [ui]},
-                "result": (view, {"pick": pick, "hide": hide, "kind": kind, "px": px, "loose": loose}, room(n, h, w).copy_(pick))}
-
-    @classmethod
-    def _other_clip(cls, images, clip, clicks):
-        """were the numbers and clicks picked on another video? None: the caller does not say (a workflow run without the panel).
-        Empty: saved before the video was kept with the pick. Clicks are then from an older session, for whatever video"""
-        if clip is None:
-            return False
-        return clip != _clip_key(images)[0] if clip else bool(cls._clicked(clicks))
+        return {"ui": {"rotopick": [ui]}, "result": out}
 
     @staticmethod
     def _clicked(text, at=0):
@@ -1257,34 +1283,18 @@ class RotoPick:
                 "chosen": [i + 1 for i in chosen], "at": at, "total": n}
 
 
-def waits(manual_pick, only_find=False, wait_for_go=False, go=False):
-    """does this run stop at Roto Pick until Go is pressed? (batch.py asks too: such a run is no try of the video)"""
-    return bool(manual_pick and wait_for_go and not go and not only_find)
+def _live_pick():
+    if __package__:
+        from . import live_pick
+    else:
+        import live_pick
+    return live_pick
 
 
 def _blocker():
     """ComfyUI's "do not run what comes after this", without an error"""
     from comfy_execution.graph_utils import ExecutionBlocker
     return ExecutionBlocker
-
-
-class RotoPickFrames:
-    """what the "Load video" button of Roto Pick runs in its place: the pictures for the slider, without SAM"""
-    CATEGORY = "image/roto"
-    FUNCTION = "frames"
-    OUTPUT_NODE = True
-    RETURN_TYPES = ()
-    DEPRECATED = True           # not for placing by hand: keeps it out of the node menu
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"images": ("IMAGE",)}}
-
-    def frames(self, images):
-        files, size = _frame_files(images)
-        return {"ui": {"rotopick": [{"clip": _FRAMES["key"][0], "views": [{"at": f, "frame": x, "ids": None} for f, x in enumerate(files)], "size": list(size),
-                                     "names": [], "first": [], "best": [], "chosen": [], "at": 0, "total": len(files),
-                                     "cuts": find_cuts(images), "clicks": None, "frames": True}]}}
 
 
 class RotoFinish:
@@ -1373,6 +1383,5 @@ class RotoFinish:
 
 clean_edges_fn = clean_edges      # the node's switch has the same name as the function
 
-NODE_CLASS_MAPPINGS = {"RotoPick": RotoPick, "RotoFinish": RotoFinish, "RotoPickFrames": RotoPickFrames}
-NODE_DISPLAY_NAME_MAPPINGS = {"RotoPick": "Roto Pick (SAM 3.1)", "RotoFinish": "Roto Finish (RGBA)",
-                              "RotoPickFrames": "Roto Pick frames (used by its Load video button)"}
+NODE_CLASS_MAPPINGS = {"RotoPick": RotoPick, "RotoFinish": RotoFinish}
+NODE_DISPLAY_NAME_MAPPINGS = {"RotoPick": "Roto Pick (SAM 3.1)", "RotoFinish": "Roto Finish (RGBA)"}
